@@ -348,8 +348,8 @@ func extractHostIPs(records []model.DNSRecord) []string {
 }
 
 // buildAssets는 루트 도메인과 서브도메인을 IP 기준으로 묶어 중복 없는 자산 목록을 만든다.
-// 같은 IP를 가리키는 여러 호스트명은 하나의 자산으로 합쳐 포트 스캔 중복을 방지하고,
-// IP를 해석하지 못한 호스트명은 호스트명 자체를 대상으로 삼는다.
+// 같은 IP를 가리키는 여러 호스트명은 하나의 자산으로 합쳐 포트 스캔 중복을 방지한다.
+// CNAME만 확인되고 IP가 없는 서브도메인은 보고서·takeover 전용이므로 능동 스캔 자산에서 제외한다.
 // 반환 순서는 최초 등장 순으로 안정적이다.
 func buildAssets(domain string, rootIPs []string, subs []model.Subdomain) []*scanAsset {
 	order := make([]string, 0)
@@ -380,10 +380,9 @@ func buildAssets(domain string, rootIPs []string, subs []model.Subdomain) []*sca
 		}
 	}
 
-	// 서브도메인: 각 IP별로 등록하되, IP가 없으면 서브도메인명 자체로 등록한다.
+	// 서브도메인: 확인된 IP별로만 등록한다. IP 없는 CNAME-only 결과는 능동 스캔하지 않는다.
 	for _, s := range subs {
 		if len(s.IPs) == 0 {
-			add(s.Name, s.Name)
 			continue
 		}
 		for _, ip := range s.IPs {

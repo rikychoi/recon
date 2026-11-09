@@ -36,6 +36,16 @@ func (f fakeSubs) Enumerate(ctx context.Context, domain string) ([]model.Subdoma
 	return f.subs, f.err
 }
 
+// recordingTakeover는 takeover 검사에 전달된 서브도메인을 기록한다.
+type recordingTakeover struct {
+	subs []model.Subdomain
+}
+
+func (r *recordingTakeover) Detect(_ context.Context, _ string, subs []model.Subdomain) []model.Vulnerability {
+	r.subs = append([]model.Subdomain(nil), subs...)
+	return []model.Vulnerability{{ID: "TAKEOVER-TEST", Target: "gone.example.com", Severity: "high", Source: "takeover"}}
+}
+
 // recordingPorts는 호출된 대상 목록을 스레드 세이프하게 기록하는 PortScanner 페이크이다.
 // 자산별로 병렬 호출되므로 뮤텍스로 보호한다. 각 대상에 대해 80 포트가 열린 것으로 반환한다.
 type recordingPorts struct {
@@ -189,6 +199,36 @@ func TestOrchestratorDedupsSharedIP(t *testing.T) {
 	// 열린 포트(80)가 host:port 엔드포인트로 연계되어 IP 단위로 한 번만 전달되어야 한다.
 	if len(vuln.calls[0]) != 1 || vuln.calls[0][0] != "1.2.3.4:80" {
 		t.Errorf("취약점 점검 대상 = %v, 기대값 [1.2.3.4:80] (열린 포트 연계, IP 단위)", vuln.calls[0])
+	}
+}
+
+// TestOrchestratorKeepsIPLessCNAMEForTakeoverOnly는 CNAME-only 결과가 takeover에는 전달되지만
+// 포트·취약점 능동 스캔 대상에는 포함되지 않는지 검증한다.
+func TestOrchestratorKeepsIPLessCNAMEForTakeoverOnly(t *testing.T) {
+	dns := fakeDNS{records: []model.DNSRecord{
+		{Type: "A", Name: "example.com", Value: "10.0.0.1"},
+	}}
+	subs := fakeSubs{subs: []model.Subdomain{
+		{Name: "gone.example.com"},
+	}}
+	ports := &recordingPorts{}
+	takeover := &recordingTakeover{}
+	orch := NewOrchestratorWithPortScan(dns, subs, ports, nil)
+	orch.SetTakeover(takeover)
+
+	result, err := orch.Run(context.Background(), "example.com")
+	if err != nil {
+		t.Fatalf("Run 오류: %v", err)
+	}
+	if len(takeover.subs) != 1 || takeover.subs[0].Name != "gone.example.com" {
+		t.Fatalf("takeover 입력 누락: %+v", takeover.subs)
+	}
+	keys := ports.scannedKeys()
+	if len(keys) != 1 || keys["10.0.0.1"] != 1 {
+		t.Fatalf("IP 없는 CNAME이 능동 스캔됨: %v", keys)
+	}
+	if len(result.Asset.Subdomains) != 1 || len(result.Vulnerabilities) != 1 {
+		t.Fatalf("보고서/takeover 결과 누락: %+v", result)
 	}
 }
 

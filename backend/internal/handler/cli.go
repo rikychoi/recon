@@ -167,7 +167,8 @@ func buildOrchestrator(ctx context.Context, opts Options, progress io.Writer) (*
 	}
 
 	subScanner := service.NewBruteSubdomainScanner(nil, 20)
-	subScanner.SetProgress(progress) // 와일드카드/하이재킹 감지 등 진행 상황 출력
+	subScanner.EnableTLSSAN(opts.AllowPublic) // 외부 서비스 없이 현재 TLS 인증서 SAN을 후보로 수집한다.
+	subScanner.SetProgress(progress)          // 와일드카드/하이재킹 감지 등 진행 상황 출력
 	orch := service.NewOrchestratorWithPortScan(
 		service.NewNetDNSResolver(),
 		subScanner,

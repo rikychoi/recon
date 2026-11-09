@@ -2,14 +2,18 @@ package service
 
 import (
 	"context"
+	"errors"
+	"reflect"
 	"strings"
 	"testing"
 )
 
-// fakeHostResolver는 호스트별 IP를 지정하고, 그 외에는 와일드카드 IP(설정 시)로 응답하는 가짜 리졸버다.
+// fakeHostResolver는 호스트별 IP/CNAME을 지정하고, 그 외에는 와일드카드 응답(설정 시)을 반환한다.
 type fakeHostResolver struct {
-	hosts      map[string][]string // 명시적으로 존재하는 호스트
-	wildcardIP string              // 비어있지 않으면 미지정 호스트를 이 IP로 응답(하이재킹 흉내)
+	hosts         map[string][]string // 명시적으로 존재하는 호스트
+	cnames        map[string]string   // 호스트별 명시적 CNAME
+	wildcardIP    string              // 미지정 호스트에 반환할 하이재킹 IP
+	wildcardCNAME string              // 미지정 호스트에 반환할 와일드카드 CNAME
 }
 
 func (f *fakeHostResolver) LookupHost(_ context.Context, host string) ([]string, error) {
@@ -22,11 +26,32 @@ func (f *fakeHostResolver) LookupHost(_ context.Context, host string) ([]string,
 	return nil, &fakeHostErr{host}
 }
 
+func (f *fakeHostResolver) LookupCNAME(_ context.Context, host string) (string, error) {
+	if cname, ok := f.cnames[host]; ok {
+		return cname + ".", nil
+	}
+	if f.wildcardCNAME != "" {
+		return f.wildcardCNAME + ".", nil
+	}
+	return host + ".", nil
+}
+
+type fakeSANCollector struct {
+	names       []string
+	err         error
+	allowPublic []bool
+}
+
+func (f *fakeSANCollector) Collect(_ context.Context, _ string, allowPublic bool) ([]string, error) {
+	f.allowPublic = append(f.allowPublic, allowPublic)
+	return f.names, f.err
+}
+
 type fakeHostErr struct{ h string }
 
 func (e *fakeHostErr) Error() string { return "no such host: " + e.h }
 
-// TestEnumerate_NoWildcard는 정상 DNS에서 실제 존재하는 서브도메인만 반환하는지 검증한다.
+// TestEnumerate_NoWildcard는 정상 DNS에서 A/AAAA로 확인되는 서브도메인만 반환하는지 검증한다.
 func TestEnumerate_NoWildcard(t *testing.T) {
 	res := &fakeHostResolver{hosts: map[string][]string{
 		"www.example.com": {"1.2.3.4"},
@@ -36,20 +61,31 @@ func TestEnumerate_NoWildcard(t *testing.T) {
 	s.resolver = res
 
 	out, _ := s.Enumerate(context.Background(), "example.com")
-	if len(out) != 2 {
-		t.Fatalf("실존 2개 기대, got %d: %+v", len(out), out)
+	if len(out) != 2 || out[0].Name != "api.example.com" || out[1].Name != "www.example.com" {
+		t.Fatalf("이름순 실존 2개 기대, got %d: %+v", len(out), out)
 	}
 }
 
-// TestEnumerate_WildcardHijack는 하이재킹(모든 이름이 특정 IP로 해석) 시 가짜 후보를 제외하는지 검증한다.
+// TestEnumerate_DanglingCNAME은 IP가 없어도 명시적 CNAME이 있으면 결과에 남기는지 검증한다.
+func TestEnumerate_DanglingCNAME(t *testing.T) {
+	res := &fakeHostResolver{cnames: map[string]string{
+		"gone.example.com": "missing.herokuapp.com",
+	}}
+	s := NewBruteSubdomainScanner([]string{"gone", "nope"}, 2)
+	s.resolver = res
+
+	out, _ := s.Enumerate(context.Background(), "example.com")
+	if len(out) != 1 || out[0].Name != "gone.example.com" || out[0].IPs == nil || len(out[0].IPs) != 0 {
+		t.Fatalf("CNAME-only 결과 1개 기대, got %+v", out)
+	}
+}
+
+// TestEnumerate_WildcardHijack는 모든 이름이 특정 IP로 해석될 때 가짜 후보를 제외하는지 검증한다.
 func TestEnumerate_WildcardHijack(t *testing.T) {
-	// 218.38.137.27로 모든 미지정 호스트가 해석되는 하이재킹 환경.
-	// 단, real.example.com만 진짜 다른 IP를 가진 실제 서브도메인.
 	res := &fakeHostResolver{
 		hosts:      map[string][]string{"real.example.com": {"10.0.0.9"}},
 		wildcardIP: "218.38.137.27",
 	}
-	// 워드리스트에 real 포함 + 하이재킹으로 다 잡힐 이름들
 	s := NewBruteSubdomainScanner([]string{"real", "www", "admin", "vpn", "ftp"}, 5)
 	s.resolver = res
 
@@ -59,17 +95,96 @@ func TestEnumerate_WildcardHijack(t *testing.T) {
 	}
 }
 
-// TestIsAllWildcard는 IP 집합이 전부 와일드카드일 때만 true인지 검증한다.
-func TestIsAllWildcard(t *testing.T) {
-	wc := map[string]bool{"218.38.137.27": true}
-	if !isAllWildcard([]string{"218.38.137.27"}, wc) {
-		t.Error("와일드카드 IP만 있으면 true여야 함")
+// TestEnumerate_WildcardCNAME은 존재하지 않는 모든 이름에 붙는 CNAME을 실제 결과에서 제외하는지 검증한다.
+func TestEnumerate_WildcardCNAME(t *testing.T) {
+	res := &fakeHostResolver{wildcardCNAME: "sink.example.net"}
+	s := NewBruteSubdomainScanner([]string{"www", "admin"}, 2)
+	s.resolver = res
+
+	out, _ := s.Enumerate(context.Background(), "example.com")
+	if len(out) != 0 {
+		t.Fatalf("와일드카드 CNAME 결과는 0개여야 함: %+v", out)
 	}
-	if isAllWildcard([]string{"218.38.137.27", "10.0.0.1"}, wc) {
-		t.Error("진짜 IP가 섞이면 false여야 함")
+}
+
+// TestEnumerate_KeepsIndependentIPEvidence는 CNAME이 와일드카드여도 실제 IP가 있으면 유지하는지 검증한다.
+func TestEnumerate_KeepsIndependentIPEvidence(t *testing.T) {
+	res := &fakeHostResolver{
+		hosts:         map[string][]string{"real.example.com": {"10.0.0.9"}},
+		wildcardCNAME: "sink.example.net",
 	}
-	if isAllWildcard([]string{"1.2.3.4"}, map[string]bool{}) {
-		t.Error("와일드카드 집합이 비면 false여야 함")
+	s := NewBruteSubdomainScanner([]string{"real"}, 1)
+	s.resolver = res
+
+	out, _ := s.Enumerate(context.Background(), "example.com")
+	if len(out) != 1 || !reflect.DeepEqual(out[0].IPs, []string{"10.0.0.9"}) {
+		t.Fatalf("독립된 실제 IP 증거는 유지되어야 함: %+v", out)
+	}
+}
+
+// TestEnumerate_SANRevalidatedAndSorted는 SAN 후보를 DNS로 재검증하고 결과/IP를 정렬·중복 제거하는지 검증한다.
+func TestEnumerate_SANRevalidatedAndSorted(t *testing.T) {
+	res := &fakeHostResolver{hosts: map[string][]string{
+		"www.example.com": {"10.0.0.2"},
+		"api.example.com": {"10.0.0.3", "10.0.0.1", "10.0.0.3"},
+	}}
+	san := &fakeSANCollector{names: []string{
+		"API.EXAMPLE.COM.", "api.example.com", "stale.example.com", "outside.test",
+		"*.example.com", "example.com",
+	}}
+	s := NewBruteSubdomainScanner([]string{"www"}, 3)
+	s.resolver = res
+	s.san = san
+	s.allowPublic = true
+
+	out, err := s.Enumerate(context.Background(), "example.com")
+	if err != nil {
+		t.Fatalf("Enumerate 오류: %v", err)
+	}
+	want := []modelSubdomainView{
+		{Name: "api.example.com", IPs: []string{"10.0.0.1", "10.0.0.3"}},
+		{Name: "www.example.com", IPs: []string{"10.0.0.2"}},
+	}
+	got := make([]modelSubdomainView, len(out))
+	for i, sub := range out {
+		got[i] = modelSubdomainView{Name: sub.Name, IPs: sub.IPs}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("SAN 재검증/정렬 결과 = %+v, want %+v", got, want)
+	}
+	if !reflect.DeepEqual(san.allowPublic, []bool{true}) {
+		t.Fatalf("allowPublic 전달 오류: %v", san.allowPublic)
+	}
+}
+
+type modelSubdomainView struct {
+	Name string
+	IPs  []string
+}
+
+// TestEnumerate_SANFailureIsBestEffort는 SAN 수집 실패가 워드리스트 DNS 결과를 막지 않는지 검증한다.
+func TestEnumerate_SANFailureIsBestEffort(t *testing.T) {
+	res := &fakeHostResolver{hosts: map[string][]string{"www.example.com": {"10.0.0.2"}}}
+	s := NewBruteSubdomainScanner([]string{"www"}, 1)
+	s.resolver = res
+	s.san = &fakeSANCollector{err: errors.New("TLS 실패")}
+
+	out, err := s.Enumerate(context.Background(), "example.com")
+	if err != nil || len(out) != 1 || out[0].Name != "www.example.com" {
+		t.Fatalf("SAN 실패 후 워드리스트 결과 유지 실패: err=%v out=%+v", err, out)
+	}
+}
+
+// TestFilterSANCandidates는 SAN 범위·형식·wildcard 필터와 중복 제거를 검증한다.
+func TestFilterSANCandidates(t *testing.T) {
+	got := filterSANCandidates("Example.COM.", []string{
+		"API.EXAMPLE.COM.", "deep.api.example.com", "api.example.com",
+		"*.example.com", "example.com", "notexample.com", "bad_name.example.com",
+		"192.0.2.1", "",
+	})
+	want := []string{"api.example.com", "deep.api.example.com"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("SAN 후보 = %v, want %v", got, want)
 	}
 }
 

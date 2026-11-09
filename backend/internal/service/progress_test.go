@@ -26,8 +26,8 @@ func TestProgressfWritesFormatted(t *testing.T) {
 
 // TestOrchestratorProgress는 SetProgress 지정 시 각 단계의 진행 로그가 출력되는지 검증한다.
 func TestOrchestratorProgress(t *testing.T) {
-	dns := fakeDNS{records: []model.DNSRecord{{Type: "A", Name: "x", Value: "1.1.1.1"}}}
-	subs := fakeSubs{subs: []model.Subdomain{{Name: "www.x"}}}
+	dns := fakeDNS{records: []model.DNSRecord{{Type: "A", Name: "x", Value: "10.0.0.1"}}}
+	subs := fakeSubs{subs: []model.Subdomain{{Name: "www.x", IPs: []string{"10.0.0.2"}}}}
 	ports := &recordingPorts{}
 	vuln := &recordingVuln{}
 
