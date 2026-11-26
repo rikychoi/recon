@@ -138,6 +138,9 @@ go run ./cmd/recon -domain example.com -nmap -msf-search -nvd \
 
 > 상세한 옵션·아키텍처·개발 규칙은 [backend/README.md](backend/README.md)를 참고하세요.
 
+> 향후 API 경로 점검, `passive`/`active` 모드와 로컬 웹 콘솔은 아직 구현되지 않은 계획입니다.
+> 자세한 범위와 승인 게이트는 [웹 콘솔 및 스캔 모드 단순화 계획](backend/docs/WEB_CONSOLE_AND_SCAN_MODES_PLAN.md)을 참고하세요.
+
 <br>
 
 

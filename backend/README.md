@@ -462,6 +462,11 @@ go test ./... -race    # 병렬 처리 안전성까지 검증
 외부 도구(nmap/nuclei/msfconsole)가 없어도 테스트는 통과합니다. metasploit 실행 경로는
 **가짜 msfconsole 바이너리를 주입**해 실제 설치 없이 검증합니다.
 
+## 향후 계획
+
+API 경로 점검, `passive`/`active` 모드 단순화와 로컬 웹 콘솔은 현재 구현되지 않은 제안입니다.
+범위, 안전장치와 구현 전 승인 항목은 [웹 콘솔 및 스캔 모드 단순화 계획](docs/WEB_CONSOLE_AND_SCAN_MODES_PLAN.md)에 정리되어 있습니다.
+
 ---
 
 ## 사용 범위 / 주의
