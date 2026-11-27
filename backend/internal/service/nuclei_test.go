@@ -1,6 +1,9 @@
 package service
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -27,5 +30,32 @@ func TestParseNucleiLines(t *testing.T) {
 	}
 	if vulns[0].Source != "nuclei" {
 		t.Errorf("source = %q, want nuclei", vulns[0].Source)
+	}
+}
+
+func TestNucleiScanURLsUsesSeparateArgv(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "args.txt")
+	script := filepath.Join(dir, "fake-nuclei")
+	source := "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\"; done > \"" + argsFile + "\"\nprintf '%s\\n' '{\"template-id\":\"api-test\",\"host\":\"http://127.0.0.1/v1\",\"info\":{\"name\":\"API Test\",\"severity\":\"high\"}}'\n"
+	if err := os.WriteFile(script, []byte(source), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	url := "http://127.0.0.1/v1?x=1&y=2"
+	vulns, err := NewNucleiScanner(script).ScanURLs(context.Background(), []string{url})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vulns) != 1 || vulns[0].ID != "api-test" {
+		t.Fatalf("vulnerabilities = %#v", vulns)
+	}
+	args, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(args)), "\n")
+	want := []string{"-jsonl", "-silent", "-target", url}
+	if strings.Join(lines, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("argv = %#v, want %#v", lines, want)
 	}
 }

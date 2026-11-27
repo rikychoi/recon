@@ -1,0 +1,3 @@
+{{define "job.html"}}<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="recon-csrf-token" content="{{.Token}}"><meta name="recon-job-id" content="{{.Job.ID}}"><title>Recon Job</title><link rel="stylesheet" href="/static/style.css"><script defer src="/static/app.js"></script></head>
+<body><main><h1>작업 {{.Job.ID}}</h1><p id="job-state">{{.Job.State}}</p><button id="cancel-job" type="button">취소</button><p><a href="/api/v1/jobs/{{.Job.ID}}/result?format=json">JSON 보고서</a> <a href="/api/v1/jobs/{{.Job.ID}}/result?format=text">텍스트 보고서</a></p><pre id="events"></pre></main></body></html>{{end}}

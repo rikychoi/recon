@@ -32,6 +32,12 @@ type fakeSubs struct {
 	err  error
 }
 
+type hostResolverFunc func(context.Context, string) ([]string, error)
+
+func (f hostResolverFunc) LookupHost(ctx context.Context, host string) ([]string, error) {
+	return f(ctx, host)
+}
+
 func (f fakeSubs) Enumerate(ctx context.Context, domain string) ([]model.Subdomain, error) {
 	return f.subs, f.err
 }
@@ -334,6 +340,140 @@ func TestOrchestratorBlocksPublicIP(t *testing.T) {
 	}
 	if ports2.scannedKeys()["8.8.8.8"] != 1 {
 		t.Errorf("-allow-public 인데 공인 IP가 스캔되지 않음: %v", ports2.scannedKeys())
+	}
+}
+
+func TestOrchestratorResolvesHostnameAssetsFailClosed(t *testing.T) {
+	tests := []struct {
+		name        string
+		allowPublic bool
+		resolve     func(context.Context, string) ([]string, error)
+		want        map[string]int
+	}{
+		{
+			name: "해석 실패",
+			resolve: func(context.Context, string) ([]string, error) {
+				return nil, errors.New("temporary DNS failure")
+			},
+			want: map[string]int{},
+		},
+		{
+			name: "공인 IP만 반환",
+			resolve: func(context.Context, string) ([]string, error) {
+				return []string{"8.8.8.8"}, nil
+			},
+			want: map[string]int{},
+		},
+		{
+			name: "공인과 사설 혼합",
+			resolve: func(context.Context, string) ([]string, error) {
+				return []string{"8.8.8.8", "192.168.10.2"}, nil
+			},
+			want: map[string]int{"192.168.10.2": 1},
+		},
+		{
+			name: "중복 IP",
+			resolve: func(context.Context, string) ([]string, error) {
+				return []string{"192.168.10.2", "192.168.10.2", "192.168.10.3"}, nil
+			},
+			want: map[string]int{"192.168.10.2": 1, "192.168.10.3": 1},
+		},
+		{
+			name:        "공인 IP 명시 허용",
+			allowPublic: true,
+			resolve: func(context.Context, string) ([]string, error) {
+				return []string{"8.8.8.8", "192.168.10.2"}, nil
+			},
+			want: map[string]int{"8.8.8.8": 1, "192.168.10.2": 1},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ports := &recordingPorts{}
+			orch := NewOrchestratorWithPortScan(fakeDNS{err: errors.New("root lookup failed")}, nil, ports, nil)
+			orch.resolver = hostResolverFunc(tt.resolve)
+			orch.SetAllowPublic(tt.allowPublic)
+			result, err := orch.Run(context.Background(), "app.test.local")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Asset.Domain != "app.test.local" {
+				t.Fatalf("수동 자산 식별 결과가 누락됨: %+v", result.Asset)
+			}
+			got := ports.scannedKeys()
+			if len(got) != len(tt.want) {
+				t.Fatalf("스캔 대상 = %v, want %v", got, tt.want)
+			}
+			for key, count := range tt.want {
+				if got[key] != count {
+					t.Fatalf("스캔 대상 = %v, want %v", got, tt.want)
+				}
+			}
+			if got["app.test.local"] != 0 || (!tt.allowPublic && got["8.8.8.8"] != 0) {
+				t.Fatalf("외부 스캐너에 호스트명/차단 공인 IP가 전달됨: %v", got)
+			}
+		})
+	}
+}
+
+func TestOrchestratorHostnameResolutionHonorsContextCancellation(t *testing.T) {
+	ports := &recordingPorts{}
+	started := make(chan struct{})
+	orch := NewOrchestratorWithPortScan(fakeDNS{err: errors.New("root lookup failed")}, nil, ports, nil)
+	orch.resolver = hostResolverFunc(func(ctx context.Context, _ string) ([]string, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = orch.Run(ctx, "app.test.local")
+	}()
+	<-started
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("취소된 DNS 해석이 반환되지 않았다")
+	}
+	if got := ports.scannedKeys(); len(got) != 0 {
+		t.Fatalf("취소 후 외부 스캐너가 호출됨: %v", got)
+	}
+}
+
+func TestGuardPublicAssetsReturnsDeterministicDeduplicatedIPs(t *testing.T) {
+	orch := NewOrchestrator(nil, nil, nil)
+	orch.resolver = hostResolverFunc(func(context.Context, string) ([]string, error) {
+		return []string{"10.0.0.2", "10.0.0.1", "10.0.0.2"}, nil
+	})
+	assets := []*scanAsset{
+		{key: "app.test.local", hostnames: []string{"app.test.local"}},
+		{key: "10.0.0.2", hostnames: []string{"duplicate.test.local"}},
+	}
+	got := orch.guardPublicAssets(context.Background(), assets)
+	if len(got) != 2 || got[0].key != "10.0.0.1" || got[1].key != "10.0.0.2" {
+		t.Fatalf("정렬/중복 제거된 자산 = %+v", got)
+	}
+	if len(got[1].hostnames) != 2 || got[1].hostnames[0] != "app.test.local" || got[1].hostnames[1] != "duplicate.test.local" {
+		t.Fatalf("중복 IP 호스트 귀속 = %+v", got[1].hostnames)
+	}
+}
+
+func TestOrchestratorPassiveDoesNotResolveFallbackHostname(t *testing.T) {
+	called := false
+	orch := NewOrchestrator(fakeDNS{err: errors.New("root lookup failed")}, nil, nil)
+	orch.resolver = hostResolverFunc(func(context.Context, string) ([]string, error) {
+		called = true
+		return nil, errors.New("unexpected")
+	})
+	result, err := orch.Run(context.Background(), "app.test.local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if called || result.Asset.Domain != "app.test.local" {
+		t.Fatalf("passive 결과/해석 경계 오류: called=%v result=%+v", called, result)
 	}
 }
 

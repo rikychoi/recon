@@ -1,24 +1,22 @@
 # 웹 콘솔 및 스캔 모드 단순화 계획
 
-> **상태: 계획 / 미구현 / 승인 전**
+> **상태: P1-P3 구현 완료 / P4 보류**
 >
-> 이 문서는 향후 구현 방향을 검토하기 위한 설계안이며 구현 약속이나 현재 사용법이 아닙니다.
-> 현재 동작과 옵션의 기준은 `backend/README.md`와 현재 CLI 구현입니다. 아래의 타입, 파일,
-> 명령, HTTP 경로, 기본값은 모두 제안이며 각 단계의 승인 게이트를 통과하기 전에는 사용할 수 없습니다.
+> 이 문서는 승인된 P1-P3 설계와 기능 변경의 구현 기록입니다. 현재 사용법은
+> `backend/README.md`를 기준으로 하며, P4 항목만 향후 별도 승인 대상입니다.
 
-## 1. 현재 상태와 변경 동기
+## 1. 구현 상태와 변경 동기
 
-현재 저장소에서 확인되는 구현은 다음과 같습니다.
+P1-P3 구현 결과는 다음과 같습니다.
 
-- `cmd/recon`에서 시작하는 CLI만 제공됩니다. 웹 서버와 웹 API는 없습니다.
-- `internal/handler/cli.go`의 평면 `Options`가 기능별 플래그를 받고, 외부 도구 확인부터
-  스캐너 조립, 실행, 파일/표준 출력까지 담당합니다.
+- `cmd/recon` CLI와 `cmd/recon-web` loopback 웹 콘솔을 제공합니다.
+- `internal/handler/cli.go`는 공개·legacy 플래그를 `ScanRequest`로 변환하며 스캐너를 직접 조립하지 않습니다.
 - `internal/service/orchestrator.go`의 `Recon`/`Orchestrator`가 도메인 기반 자산 식별과
   자산별 병렬 점검 흐름을 실행합니다.
 - `internal/service/scanner.go`가 DNS, 서브도메인, 포트, 취약점 스캐너 인터페이스를 정의합니다.
 - 결과는 `internal/model/result.go`의 `ScanResult`로 모이고 `model/output.go`가 text/JSON으로
   출력합니다.
-- `ScanRunner`, `ScanPlanBuilder`, `APIScanner`, 작업 관리자와 웹 핸들러는 아직 없습니다.
+- `ScanRunner`, `ScanPlanBuilder`, `APIScanner`, 작업 관리자와 웹 핸들러가 구현되었습니다.
 
 기능별 CLI 플래그가 늘어난 상태에서 API 경로 점검과 웹 콘솔을 각자 조립하면 실행 정책이
 CLI와 웹 사이에서 달라질 수 있습니다. 따라서 먼저 `passive`/`active` 두 모드로 기능 선택을
@@ -29,7 +27,7 @@ CLI와 웹 사이에서 달라질 수 있습니다. 따라서 먼저 `passive`/`
 ### 목표
 
 - 사용자가 선택하는 스캔 기능을 `passive` 또는 `active` 두 모드로 제한합니다.
-- CLI와 향후 웹 콘솔이 같은 `ScanRequest`, `ScanRunner`, `ScanPlanBuilder`를 사용합니다.
+- CLI와 웹 콘솔이 같은 `ScanRequest`, `ScanRunner`, `ScanPlanBuilder`를 사용합니다.
 - 명시적으로 입력한 API URL을 active 모드에서 nuclei로 점검할 수 있는 별도 경계를 둡니다.
 - 웹 요청은 비동기 작업으로 실행하고 상태, 진행 상황, 취소, 결과 다운로드를 제공합니다.
 - 현재 `ScanResult`와 text/JSON 보고서 흐름을 가능한 한 유지합니다.
@@ -55,9 +53,9 @@ CLI와 웹 사이에서 달라질 수 있습니다. 따라서 먼저 `passive`/`
 하위 API가 되어 정책이 중복되고, 구조화되지 않은 진행 출력과 프로세스 생명주기를 다시
 해석해야 하므로 채택하지 않습니다. CLI와 웹은 서로를 호출하지 않는 동등한 어댑터입니다.
 
-## 4. 제안 아키텍처와 데이터 흐름
+## 4. 구현 아키텍처와 데이터 흐름
 
-아래 구조 전체는 **제안이며 미구현**입니다.
+아래 구조는 P1-P3에서 구현되었습니다.
 
 ```text
 cmd/recon ───────> CLI handler ──┐
@@ -87,9 +85,9 @@ cmd/recon-web ───> Web handler ──┘          │
 5. 두 실행 결과는 기존 `ScanResult`로 취합하며 CLI와 웹이 같은 결과 의미를 공유합니다.
 6. CLI와 웹은 서로를 실행하지 않고, 스캔 정책을 복제하지 않습니다.
 
-### 제안 선언
+### 공유 선언
 
-정확한 Go 시그니처는 구현 승인 시 확정합니다. 의도한 최소 경계는 다음과 같습니다.
+구현된 핵심 경계는 다음과 같습니다.
 
 ```go
 type ScanMode string // "passive" | "active"
@@ -99,12 +97,15 @@ type ScanRequest struct {
     Mode        ScanMode
     APIURLs     []string
     AllowPublic bool
+    Timeout     time.Duration
 }
 
 type ProgressEvent struct {
-    ID      uint64
-    Kind    string
-    Message string
+    Sequence uint64
+    Time     time.Time
+    Phase    string
+    Level    string
+    Message  string
 }
 
 type ProgressSink interface {
@@ -112,37 +113,37 @@ type ProgressSink interface {
 }
 
 type ScanRunner interface {
-    Run(context.Context, ScanRequest, ProgressSink) (model.ScanResult, error)
+    Validate(context.Context, ScanRequest) error
+    Run(context.Context, ScanRequest, ProgressSink) (ScanOutcome, error)
 }
 
 type APIScanner interface {
-    Scan(context.Context, []string, ProgressSink) ([]model.Vulnerability, error)
+    ScanURLs(context.Context, []string) ([]model.Vulnerability, error)
 }
 ```
 
 `format`, `output`, `timeout`, 공인 대상 허용은 스캐너 기능 선택과 섞지 않는 직교 제어입니다.
 `format`/`output`은 어댑터의 결과 표현에, `timeout`은 실행 context에, `allow_public`은 공인 IP
-가드에 적용합니다. `ScanRequest`의 최종 필드와 오류 계약은 구현 전 별도 승인 대상입니다.
+가드에 적용합니다. `ScanRequest`의 최종 필드와 오류 계약은 P1-P3에서 확정되었습니다.
 
-현재의 나머지 기능 토글도 공개 기능 선택으로 남기지 않는 것을 제안합니다. `takeover`와
-EPSS/KEV 보강은 현재 기본값처럼 활성화하고, NVD 보강은 비활성화하며, info 결과는 제외하는
-고정 정책을 `ScanPlanBuilder`가 적용합니다. 이 정책 변경과 상세 플래그 제거 역시 P2 승인
-대상이며, 호환 기간 동안에는 아래의 [가정]에 따라 기존 값을 번역합니다.
+나머지 기능 토글은 공개 기능 선택으로 남기지 않았습니다. `takeover`와 active의 EPSS/KEV
+보강은 활성화하고, NVD 보강은 비활성화하며, info 결과는 제외하는 고정 정책을
+`ScanPlanBuilder`가 적용합니다. 호환 기간에는 승인된 규칙에 따라 legacy 값을 번역합니다.
 
-### 제안 파일과 책임
+### 구현 파일과 책임
 
-| 제안 경로 | 책임 | 현재 상태 |
+| 경로 | 책임 | 현재 상태 |
 | --- | --- | --- |
-| `internal/service/scan.go` | `ScanMode`, `ScanRequest`, `ScanRunner`, 진행 이벤트 경계 | 미구현 |
-| `internal/service/scanplan.go` | 모드별 고정 스캐너 계획 생성과 검증 | 미구현 |
-| `internal/service/job.go` | 큐, 상태, 취소, 결과/오류, 이벤트 구독 관리 | 미구현 |
-| `internal/service/nuclei_api.go` | 명시적 HTTP(S) API URL을 처리하는 `APIScanner` | 미구현 |
-| `internal/handler/web.go` | 화면과 `/api/v1` HTTP 어댑터 | 미구현 |
-| `internal/handler/templates/`, `internal/handler/static/` | `embed` 대상 서버 렌더링 자산 | 미구현 |
-| `cmd/recon-web/main.go` | loopback 전용 웹 프로세스 진입점 | 미구현 |
+| `internal/service/scan.go` | `ScanMode`, `ScanRequest`, `ScanRunner`, 진행 이벤트 경계 | 구현 |
+| `internal/service/scanplan.go` | 모드별 고정 스캐너 계획 생성과 검증 | 구현 |
+| `internal/service/job.go` | 큐, 상태, 취소, 결과/오류, 이벤트 구독 관리 | 구현 |
+| `internal/service/nuclei_api.go` | 명시적 HTTP(S) API URL을 처리하는 `APIScanner` | 구현 |
+| `internal/handler/web.go` | 화면과 `/api/v1` HTTP 어댑터 | 구현 |
+| `internal/handler/templates/`, `internal/handler/static/` | `embed` 대상 서버 렌더링 자산 | 구현 |
+| `cmd/recon-web/main.go` | loopback 전용 웹 프로세스 진입점 | 구현 |
 
-기존 `Orchestrator`, 스캐너 인터페이스와 `ScanResult`는 재사용 대상으로 둡니다. P1에서는 동작을
-바꾸지 않고 현재 CLI 조립을 공유 runner/plan 경계로 옮긴 뒤 동등성 테스트를 먼저 확보합니다.
+기존 `Orchestrator`, 스캐너 인터페이스와 `ScanResult`를 재사용합니다. P1에서 CLI 조립을
+공유 runner/plan 경계로 옮기고 P2에서 승인된 두 모드 정책을 적용했습니다.
 
 ## 5. 스캔 모드와 API 점검 계약
 
@@ -168,7 +169,7 @@ handshake가 발생할 수 있으므로 **완전한 비접촉(contactless) 모�
 - 제품별 Metasploit 모듈 검색과 `check`만 수행하는 `MSFSearch`
 - 명시적으로 입력한 API URL에 대한 별도 `APIScanner`/nuclei 점검
 
-실제 exploit을 실행할 수 있는 `MetasploitScanner`는 active 계획에 포함하지 않습니다. 웹에서는
+실제 exploit을 실행할 수 있었던 `MetasploitScanner` 구현과 production 경로는 제거했습니다. 웹에서는
 `confirm_active`와 `confirm_authorized`가 모두 참이어야 active 작업을 생성합니다.
 
 ### API 점검 1단계
@@ -180,7 +181,8 @@ handshake가 발생할 수 있으므로 **완전한 비접촉(contactless) 모�
 - userinfo(`user:pass@host`)와 fragment(`#...`)가 있는 URL은 거부합니다.
 - URL이 해석한 IP에도 기존 공인 IP 가드를 적용합니다. 공인 대상은 `allow_public`과 권한 확인이
   모두 있어야 합니다.
-- redirect, DNS 재해석 시점과 IP 고정 방식은 구현 전 보안 검토에서 확정합니다.
+- redirect 추적 옵션을 추가하지 않고, 제출 검증과 nuclei 실행 직전에 DNS를 확인합니다.
+  외부 nuclei가 다시 해석하거나 템플릿이 추가 요청을 만들 수 있으므로 IP 고정을 주장하지 않습니다.
 
 ### 공개 실행 입력의 직교성
 
@@ -193,7 +195,7 @@ handshake가 발생할 수 있으므로 **완전한 비접촉(contactless) 모�
 | `timeout` | 실행 제한 시간 | 아니요 |
 | `allow_public` | 공인 IP 실행의 명시적 허용 | 아니요 |
 
-## 6. 비동기 작업 상태와 실행 가정
+## 6. 비동기 작업 상태와 실행 기본값
 
 ### 상태 전이
 
@@ -220,11 +222,11 @@ queued ──> running ──> succeeded
 - buffer보다 오래된 이벤트를 놓친 경우 `GET /api/v1/jobs/{id}` polling으로 현재 상태를
   복구합니다. SSE는 상태 저장의 유일한 근거가 아닙니다.
 
-### 초기 운영 가정
+### 운영 기본값
 
-다음 값은 요구 사항이 아니라 구현 전에 검증할 **[가정]** 입니다.
+다음 값으로 구현했습니다.
 
-| 항목 | [가정] 기본값 | 결과 |
+| 항목 | 기본값 | 결과 |
 | --- | --- | --- |
 | listen 주소 | `127.0.0.1:8080` | loopback에서만 접근 가능 |
 | 저장소 | 메모리 전용 | 프로세스 재시작 시 작업·결과·이벤트 이력 소실 |
@@ -237,7 +239,7 @@ queued ──> running ──> succeeded
 
 영구 저장과 재시작 복구는 P4 결정 전까지 제공하지 않습니다.
 
-## 7. 웹 화면과 제안 HTTP 경로
+## 7. 웹 화면과 HTTP 경로
 
 ### 화면
 
@@ -248,9 +250,9 @@ queued ──> running ──> succeeded
 서버 렌더링 HTML은 `html/template`의 자동 escaping을 사용하고 정적 자산은 `embed`로
 바이너리에 포함합니다.
 
-### 제안 API
+### API
 
-아래 `/api/v1`은 **미승인 미래 계약**입니다. 현재 호출 가능한 API가 아닙니다.
+아래 `/api/v1`은 구현된 로컬 API입니다.
 
 | 메서드/경로 | 용도 | 주요 응답 |
 | --- | --- | --- |
@@ -261,7 +263,7 @@ queued ──> running ──> succeeded
 | `GET /api/v1/jobs/{id}/result?format=json\|text` | 완료 보고서 다운로드 | `200 OK`, `404`, `409` |
 | `POST /api/v1/jobs/{id}/cancel` | 작업 취소 | `200 OK`, `404`, `409` |
 
-제안 생성 요청은 JSON만 받습니다.
+생성 요청은 JSON만 받습니다.
 
 ```json
 {
@@ -280,7 +282,8 @@ queued ──> running ──> succeeded
 - `422`: target/mode/API URL/확인 값이 유효하지 않음
 - `429`: 대기열 상한 초과
 
-오류 응답 스키마, pagination, 이벤트 종류와 다운로드 헤더는 구현 승인 시 확정합니다.
+오류 응답은 `{error:{code,message,fields?}}`이며 목록은 `limit`(기본 20, 최대 100)을 사용합니다.
+SSE 이벤트와 다운로드 헤더는 위 API 계약에 따라 구현되었습니다.
 
 ## 8. 안전 규칙
 
@@ -306,14 +309,14 @@ queued ──> running ──> succeeded
 
 | 단계 | 내용 | 승인/완료 조건 |
 | --- | --- | --- |
-| P0 | 이 계획 문서와 README 링크 추가 | 문서만 변경, 현재 동작 불변 |
-| P1 | 공유 `ScanRunner`/`ScanPlanBuilder` 추출 | 기존 CLI 동작과 결과가 보존됨을 테스트로 입증 |
-| P2 | 승인 후 passive/active, API URL, exploit 경로 제거 구현 | 아래 기능 변경 공개 1~3을 별도 승인 |
-| P3 | 웹/작업 관리자/SSE/취소/다운로드 구현 | 아래 기능 변경 공개 4 승인, HTTP·race 테스트 통과 |
+| P0 | 이 계획 문서와 README 링크 추가 | 완료 |
+| P1 | 공유 `ScanRunner`/`ScanPlanBuilder` 추출 | 완료 |
+| P2 | passive/active, API URL, exploit 경로 제거 구현 | 승인·완료 |
+| P3 | 웹/작업 관리자/SSE/취소/다운로드 구현 | 승인·완료 |
 | P4 | 필요할 때만 영속화, OpenAPI, 원격 다중 사용자 인증/TLS, SPA 검토 | 각각 별도 설계와 승인 |
 
-P1은 동작 보존 리팩터링만 허용합니다. P2와 P3는 이 문서가 존재한다는 이유만으로 승인된
-것이 아니며, 구현 직전에 영향 범위와 최종 계약을 다시 제시하고 사용자 승인을 받아야 합니다.
+P1-P3의 최종 계약과 아래 네 기능 변경은 구현 전에 사용자 승인을 받았습니다. 이후 변경은
+현재 공개 계약을 기준으로 다시 호환성과 영향을 검토합니다.
 
 ## 10. 구현 승인 기준
 
@@ -329,23 +332,23 @@ P1은 동작 보존 리팩터링만 허용합니다. P2와 P3는 이 문서가 �
   Origin/CSRF, URL 검증, 공인 IP 가드, 보고서 다운로드 테스트를 포함합니다.
 - `go test ./... -race`가 통과합니다.
 
-## 11. 기능 변경 공개와 구현 전 승인 항목
+## 11. 승인·구현된 기능 변경 기록
 
-다음 네 항목은 모두 **제안이며 아직 승인·구현되지 않았습니다.** 각 항목은 해당 단계의 구현
-전에 다시 공개하고 명시적으로 승인받아야 합니다.
+다음 네 항목은 모두 공개 후 승인되어 P1-P3에서 구현되었습니다. 아래 원문은 변경 근거와
+되돌리기 방법을 보존하기 위한 기록입니다.
 
 ### 변경 1: CLI 상세 기능 플래그를 passive/active 모드로 단순화
 
 ```text
 WHAT     : -portscan/-nmap/-nuclei/-msf-search/-full 등 기능 선택을 -mode passive|active 하나로 대체하고 passive를 기본값으로 제안한다. -takeover/-enrich/-nvd/-include-info도 공개 선택에서 제거해 계획의 고정 정책을 따르게 하며, -format/-output/-timeout/-allow-public은 직교 옵션으로 유지한다.
 BEFORE   : 예: `recon -domain example.com -nmap -nuclei -msf-search`처럼 사용자가 스캐너 조합을 선택한다. `-full`만 지정하면 현재는 내장 TCP 포트 스캐너+nuclei+MSFSearch를 사용하고, takeover/enrich는 기본 활성, NVD/include-info는 기본 비활성이나 각각 플래그로 바꿀 수 있다.
-AFTER    : 같은 능동 점검 의도는 예: `recon -domain example.com -mode active`로 표현하고 항상 nmap -sV+nuclei+MSFSearch check를 사용한다. 기본 `passive`는 저영향 자산 탐색만 수행한다. takeover와 EPSS/KEV 보강은 고정 활성, NVD 보강은 고정 비활성, info 결과는 고정 제외한다. [가정] 기존 상세 플래그는 한 릴리스 동안 deprecated 호환 입력으로 받고 경고한 뒤 제거하며, mode와 충돌하면 사용법 오류로 거부한다.
+AFTER    : 같은 능동 점검 의도는 예: `recon -domain example.com -mode active`로 표현하고 항상 nmap -sV+nuclei+MSFSearch check를 사용한다. 기본 `passive`는 저영향 자산 탐색만 수행한다. takeover와 EPSS/KEV 보강은 고정 활성, NVD 보강은 고정 비활성, info 결과는 고정 제외한다. 기존 상세 플래그는 한 릴리스 동안 deprecated 호환 입력으로 받고 경고한 뒤 제거하며, mode와 충돌하면 사용법 오류로 거부한다.
 WHY      : CLI와 웹에서 동일한 두 가지 안전 프로필을 제공하고 스캐너 조합 정책의 중복과 잘못된 조합을 줄이기 위해 필요하다.
 SCOPE    : `cmd/recon`, `internal/handler/cli.go`, 외부 도구 사전 점검, 새 runner/plan 모듈, CLI 테스트, README 사용 예, 기존 CLI를 호출하는 사용자 스크립트/CI가 영향을 받는다.
-COMPAT   : [가정] 호환 기간에는 기존 명령이 경고와 함께 동작하지만 상세 플래그 제거 시 하위 호환되지 않는다. 특히 `-full`만 쓰던 환경도 active에서는 nmap 설치가 필요하고, 내장 스캐너와 nmap의 포트 범위·서비스 인식·실행 시간 차이로 결과와 성능이 달라질 수 있다. 비기본 takeover/enrich/NVD/include-info 조합도 제거 후에는 표현할 수 없다.
-MIGRATION: 자산 탐색 명령은 `-mode passive` 또는 기본값을 사용한다. 능동 점검 사용자는 nmap을 준비하고 `-mode active`로 이동한다. 비기본 보강/필터 정책이 필요한 사용자는 P2 승인 전에 요구를 제기해야 하며, 출력·timeout·공인 대상 허용 옵션은 그대로 별도 지정한다.
+COMPAT   : 호환 기간에는 기존 명령이 경고와 함께 동작하지만 상세 플래그 제거 시 하위 호환되지 않는다. 특히 `-full`만 쓰던 환경도 active에서는 nmap 설치가 필요하고, 내장 스캐너와 nmap의 포트 범위·서비스 인식·실행 시간 차이로 결과와 성능이 달라질 수 있다. 비기본 takeover/enrich/NVD/include-info 조합도 제거 후에는 표현할 수 없다.
+MIGRATION: 자산 탐색 명령은 `-mode passive` 또는 기본값을 사용한다. 능동 점검 사용자는 nmap을 준비하고 `-mode active`로 이동한다. 출력·timeout·공인 대상 허용 옵션은 그대로 별도 지정한다.
 ALTERNATIVES : 기존 플래그 유지, 기능별 preset 추가, 설정 파일 기반 조합을 비교했다. 기존 플래그/설정 파일은 조합 복잡도를 유지하고 preset 추가는 선택지를 더 늘리므로 두 모드로 제한하는 안을 선택했다.
-REVERT   : mode 해석과 deprecation을 제거하고 현재 `Options` 및 `buildOrchestrator`의 기능별 플래그 조립을 복원한다.
+REVERT   : mode 해석과 deprecation을 제거하고 이전 `Options` 및 `buildOrchestrator`의 기능별 플래그 조립을 복원한다.
 ```
 
 ### 변경 2: active 모드의 명시적 API URL 점검 추가
@@ -369,7 +372,7 @@ WHAT     : production CLI의 `-msf` 옵션과 exploit-capable `MetasploitScanner
 BEFORE   : 예: `recon -domain lab.local -portscan -msf`는 고정 카탈로그와 실제 exploit/payload 실행 경로를 활성화할 수 있다.
 AFTER    : 같은 옵션은 지원되지 않으며, `recon -domain lab.local -mode active`는 제품 검색과 `check`만 수행한다. exploit을 대신 실행하는 새 옵션이나 웹 경로는 제공하지 않는다.
 WHY      : 두 모드와 웹 실행 표면에서 대상에 부작용을 일으키는 경로를 구조적으로 배제하고 active 의미를 비 exploit 점검으로 고정하기 위해 필요하다.
-SCOPE    : `internal/handler/cli.go` 옵션/도구 확인/스캐너 조립, `cmd/recon`, MetasploitScanner production wiring과 관련 테스트·문서·사용자 스크립트가 영향을 받는다. 구현체 파일 자체의 삭제 여부는 구현 승인 때 결정한다.
+SCOPE    : `internal/handler/cli.go` 옵션/도구 확인/스캐너 조립, `cmd/recon`, MetasploitScanner production wiring과 관련 테스트·문서·사용자 스크립트가 영향을 받는다. 구현체와 관련 exploit 테스트 파일도 삭제했다.
 COMPAT   : `-msf` 사용자에게 명시적인 하위 호환 중단이다. `-msf-search`/`-full` 사용자도 변경 1의 mode migration이 필요하다.
 MIGRATION: 승인된 능동 검증은 active의 `MSFSearch check`로 이동한다. exploit 사용 사례의 대체 기능은 제공하지 않으며 도구 밖의 별도 승인된 실습 절차로 분리한다.
 ALTERNATIVES : 추가 확인 뒤 `-msf` 유지, 숨은 플래그/빌드 태그로 격리, production wiring 완전 제거를 비교했다. 확인 실수와 우회 노출 가능성을 남기지 않기 위해 production 경로 제거를 제안한다.
@@ -381,7 +384,7 @@ REVERT   : 명시적인 새 안전성 검토와 승인 후에만 `-msf` 옵션, 
 ```text
 WHAT     : loopback 전용 `recon-web` 서버, 서버 렌더링 화면, 미래 `/api/v1`, 비동기 작업 큐, SSE 진행, 취소, text/JSON 다운로드를 추가한다.
 BEFORE   : CLI 프로세스가 동기적으로 실행되고 stdout/파일에 결과를 쓰며, 웹 서버·작업 이력·HTTP 계약이 없다.
-AFTER    : 예: `POST /api/v1/jobs`가 유효한 JSON 요청을 받으면 `202`와 작업 ID를 반환하고, 화면/상태 API와 SSE로 진행을 확인하며 완료 보고서를 다운로드할 수 있다. [가정] 이력은 메모리에만 있어 서버 재시작 시 모두 사라진다.
+AFTER    : 예: `POST /api/v1/jobs`가 유효한 JSON 요청을 받으면 `202`와 작업 ID를 반환하고, 화면/상태 API와 SSE로 진행을 확인하며 완료 보고서를 다운로드할 수 있다. 이력은 메모리에만 있어 서버 재시작 시 모두 사라진다.
 WHY      : CLI와 같은 정책을 유지하면서 로컬 사용자가 긴 스캔의 진행·취소·보고서를 브라우저에서 관리할 수 있게 하기 위해 필요하다.
 SCOPE    : 새 `cmd/recon-web`, web handler/templates/static, `JobManager`, 진행 이벤트, runner cancel 경계, HTTP/SSE 테스트와 운영 문서가 영향을 받는다. 기존 `cmd/recon`과 `ScanResult` 소비자는 공유 경계 추출 외에 독립적으로 유지된다.
 COMPAT   : 기존 CLI에는 추가 기능이므로 호환된다. 다만 공개된 `/api/v1`은 이후 소비자가 의존할 미래 계약이므로 필드·상태·오류를 확정한 뒤 버전 규칙을 적용해야 한다. 서버 재시작 복구는 지원하지 않는다.
@@ -392,15 +395,22 @@ REVERT   : `cmd/recon-web`, web handler/assets와 job/event 모듈을 제거한�
 
 ## 12. 보류 결정과 잔여 위험
 
-### P2/P3 전에 확정할 결정
+### P1-P3에서 확정된 결정
 
-- 최종 `ScanRequest`, `ProgressEvent`, 오류 타입과 `/api/v1` 응답 스키마
-- deprecated 상세 플래그의 실제 호환 기간과 충돌 규칙
-- API redirect 허용 여부, DNS rebinding 방지와 URL별 IP 고정 시점
-- 도구 일부 누락 시 전체 거부 또는 가능한 단계만 실행할지 여부
-- TTL 청소 주기, 작업 ID 형식, 목록 pagination과 이벤트 ring 크기
-- CSRF 토큰 전달/회전 방식과 허용할 Host/Origin 집합
-- 다운로드 파일명, media type, 부분 실패를 결과에 표현하는 방식
+- 최종 `ScanRequest`, 진행 이벤트와 `/api/v1` 오류·상태 응답을 구현 계약대로 확정했습니다.
+- deprecated 상세 플래그는 한 릴리스 호환이며 `-mode`와 함께 쓰면 오류입니다.
+- API URL은 제출과 실행 직전에 DNS를 확인하고 redirect 옵션을 추가하지 않으며 IP 고정을 주장하지 않습니다.
+- active 도구가 하나라도 빠지면 전체 실행을 거부합니다.
+- TTL 24시간, 32자리 hex ID, 목록 최대 100, 이벤트 ring 256으로 확정했습니다.
+- 프로세스별 CSRF 토큰과 loopback Host/Origin만 허용합니다.
+- 부분 API 실패는 `api_scan_failed` 경고와 성공 결과로, timeout은 실패로 표현합니다.
+
+### P4 보류 범위
+
+- 영구 저장과 재시작 복구
+- OpenAPI 문서 수집·경로 자동 확장
+- 원격 bind, 인증, TLS와 다중 사용자 운영
+- 별도 SPA와 프런트엔드 빌드 체인
 
 ### 잔여 위험
 

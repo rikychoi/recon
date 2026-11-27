@@ -17,8 +17,8 @@ import (
 // MSFSearchScanner는 nmap이 인식한 서비스 제품을 근거로 Metasploit 모듈을 "동적으로 검색"하여
 // 적용 가능한 취약점 점검을 수행하는 VulnerabilityScanner 구현이다.
 //
-// 고정 카탈로그(DefaultMSFModules) 방식과 달리, 대상 제품에 해당하는 모듈을 msfconsole의
-// `search`로 실시간 발굴하므로 커버리지가 Metasploit 전체로 확장된다. 발굴한 모듈은 실제
+// 대상 제품에 해당하는 모듈을 msfconsole의 `search`로 실시간 발굴하므로 커버리지가
+// Metasploit 전체로 확장된다. 발굴한 모듈은 실제
 // 익스플로잇(run) 대신 `check`(비침투 검증)로만 확인하여, 잘 모르는 사용자도 안전하게 쓸 수 있다.
 //
 // 실행 흐름(“서비스 인식 → 적용 취약점 검색 → 안전 검증”):

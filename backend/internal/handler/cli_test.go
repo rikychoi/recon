@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
 )
@@ -28,12 +29,50 @@ func TestPromptYesNo(t *testing.T) {
 	}
 }
 
-// TestEnsureToolsSkipsDisabled은 비활성 도구에 대해 아무 경고도 내지 않는지 검증한다.
-func TestEnsureToolsSkipsDisabled(t *testing.T) {
-	var out bytes.Buffer
-	// 모든 옵션이 꺼져 있으면 어떤 도구도 확인하지 않는다.
-	ensureTools(nil, Options{}, strings.NewReader(""), &out)
-	if out.Len() != 0 {
-		t.Fatalf("비활성 옵션인데 출력이 발생했다: %q", out.String())
+// TestRunCLIMissingTarget은 필수 대상이 없으면 사용법 오류를 반환하는지 검증한다.
+func TestRunCLIMissingTarget(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := runCLI(nil, strings.NewReader(""), &stdout, &stderr); code != 2 {
+		t.Fatalf("종료 코드 = %d, want 2", code)
+	}
+	if !strings.Contains(stderr.String(), "target") {
+		t.Fatalf("target 검증 오류가 출력되지 않았다: %q", stderr.String())
+	}
+}
+
+func TestRunCLILegacyValidation(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{"mode와 legacy 혼합", []string{"-domain", "127.0.0.1", "-mode", "passive", "-nmap=false"}},
+		{"msf false도 거부", []string{"-domain", "127.0.0.1", "-msf=false"}},
+		{"부분 legacy 조합", []string{"-domain", "127.0.0.1", "-nuclei"}},
+		{"passive API URL", []string{"-domain", "127.0.0.1", "-api-url", "http://127.0.0.1/v1"}},
+		{"명시적 0 timeout", []string{"-domain", "127.0.0.1", "-timeout", "0"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := runCLI(tt.args, strings.NewReader(""), &stdout, &stderr); code != 2 {
+				t.Fatalf("종료 코드 = %d, want 2 (stderr=%q)", code, stderr.String())
+			}
+		})
+	}
+}
+
+func TestCLIToolMessagesUseParticleIndependentWording(t *testing.T) {
+	source, err := os.ReadFile("cli.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(source)
+	for _, phrase := range []string{"%s 도구가 설치되어", "%s 도구를 지금 설치", "%s 도구가 필요"} {
+		if !strings.Contains(text, phrase) {
+			t.Errorf("도구 안내 문구 누락: %q", phrase)
+		}
+	}
+	if strings.Contains(text, "%s가 설치되어") || strings.Contains(text, "%s를 지금 설치") {
+		t.Fatal("도구명에 직접 조사를 붙인 문구가 남아 있음")
 	}
 }

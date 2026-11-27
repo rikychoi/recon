@@ -36,6 +36,7 @@ type Orchestrator struct {
 	assetConcurrency int                  // 자산별 파이프라인 동시 실행 상한
 	allowPublic      bool                 // 공인(외부) IP 대상 스캔 허용 여부(기본 false=차단)
 	includeInfo      bool                 // 정보성(info/CVSS 0) 결과를 보고서에 포함할지(기본 false=제외)
+	resolver         hostResolver         // 능동 스캔 직전 호스트명을 IP로 확정하는 resolver
 }
 
 // SetIncludeInfo는 정보성(info) 결과를 취약점 목록에 포함할지 지정한다(기본 false=제외).
@@ -80,6 +81,7 @@ func NewOrchestratorWithPortScan(dns DNSResolver, subs SubdomainScanner, port Po
 		port:             port,
 		vuln:             vuln,
 		assetConcurrency: defaultAssetConcurrency,
+		resolver:         net.DefaultResolver,
 	}
 }
 
@@ -143,10 +145,6 @@ func (o *Orchestrator) Run(ctx context.Context, domain string) (model.ScanResult
 	rootIPs := extractHostIPs(result.Asset.DNSRecords)
 	assets := buildAssets(domain, rootIPs, result.Asset.Subdomains)
 
-	// 3-1) 공인(외부) IP 자산은 안전을 위해 기본 차단한다.
-	//      오타·DNS 하이재킹 등으로 의도치 않은 외부 서버를 스캔/공격하는 사고를 막는다.
-	assets = o.guardPublicAssets(assets)
-
 	if o.port == nil && o.vuln == nil {
 		// 포트 스캔·취약점 점검이 모두 비활성이면 자산 식별(+탈취 탐지) 결과만 반환한다.
 		result.Vulnerabilities = o.finishVulns(ctx, baseVulns)
@@ -154,6 +152,10 @@ func (o *Orchestrator) Run(ctx context.Context, domain string) (model.ScanResult
 		progressf(o.progress, "[*] 점검 완료 (소요 %s)\n", result.Duration().Round(time.Millisecond))
 		return result, nil
 	}
+
+	// 3-1) 능동 스캐너에는 검증된 IP만 전달한다. 호스트명은 현재 실행 컨텍스트에서 다시 해석하고,
+	//      공인(외부) IP는 안전을 위해 기본 차단하여 외부 도구의 재해석 우회를 막는다.
+	assets = o.guardPublicAssets(ctx, assets)
 
 	progressf(o.progress, "[*] 자산 %d개에 대해 포트스캔→취약점점검 병렬 실행 (동시 %d개)...\n",
 		len(assets), o.assetConcurrency)
@@ -177,6 +179,9 @@ func (o *Orchestrator) Run(ctx context.Context, domain string) (model.ScanResult
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
+				return
+			}
+			if ctx.Err() != nil {
 				return
 			}
 
@@ -272,30 +277,82 @@ func (o *Orchestrator) scanOne(ctx context.Context, a *scanAsset) ([]model.Port,
 	return ports, vulns
 }
 
-// guardPublicAssets는 자산 목록에서 공인(외부) IP 대상을 걸러낸다.
-// allowPublic이 false(기본)이면 공인 IP 자산에 경고를 출력하고 스캔 대상에서 제외한다.
-// allowPublic이 true이면 경고만 출력하고 그대로 통과시킨다.
-func (o *Orchestrator) guardPublicAssets(assets []*scanAsset) []*scanAsset {
-	kept := make([]*scanAsset, 0, len(assets))
-	var publicIPs int                // 공인 IP 자산 개수
+// guardPublicAssets는 호스트명 자산을 현재 IP로 확정한 뒤 공인(외부) IP 대상을 걸러낸다.
+// 외부 도구에는 호스트명을 넘기지 않으며, 해석 실패 자산도 능동 스캔에서 제외한다.
+func (o *Orchestrator) guardPublicAssets(ctx context.Context, assets []*scanAsset) []*scanAsset {
+	resolved := make([]*scanAsset, 0, len(assets))
+	byIP := make(map[string]*scanAsset, len(assets))
+	var publicIPs int // 공인 IP 자산 개수
+	publicSet := make(map[string]bool)
 	hostSet := make(map[string]bool) // 관련 호스트명 집합(중복 제거)
 	var hosts []string               // 등장 순서 유지용
+	resolver := o.resolver
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
 
 	for _, a := range assets {
-		ip := net.ParseIP(a.key)
-		if ip == nil || !isPublicIP(ip) {
-			kept = append(kept, a) // 사설/로컬 IP 또는 IP가 아닌 대상은 그대로 진행한다.
-			continue
+		if ctx.Err() != nil {
+			o.logf("[!] 실행 컨텍스트가 취소되어 남은 능동 스캔 자산을 제외했습니다.\n")
+			break
 		}
-		publicIPs++
-		for _, h := range a.hostnames {
-			if !hostSet[h] {
-				hostSet[h] = true
-				hosts = append(hosts, h)
+		keys := []string{a.key}
+		if net.ParseIP(a.key) == nil {
+			var err error
+			keys, err = resolver.LookupHost(ctx, a.key)
+			if err != nil || len(keys) == 0 {
+				o.logf("[!] %s 호스트를 IP로 확인하지 못해 능동 스캔에서 제외했습니다.\n", a.key)
+				continue
 			}
+			if ctx.Err() != nil {
+				o.logf("[!] %s 호스트 확인 중 실행 컨텍스트가 취소되어 능동 스캔에서 제외했습니다.\n", a.key)
+				break
+			}
+			sort.SliceStable(keys, func(i, j int) bool {
+				left, right := net.ParseIP(keys[i]), net.ParseIP(keys[j])
+				if left == nil {
+					return false
+				}
+				if right == nil {
+					return true
+				}
+				return left.String() < right.String()
+			})
 		}
-		if o.allowPublic {
-			kept = append(kept, a) // 허용 시 그대로 진행(요약은 아래 한 줄로)
+
+		for _, key := range keys {
+			ip := net.ParseIP(key)
+			if ip == nil {
+				o.logf("[!] %s 호스트의 잘못된 IP 응답 %q을 능동 스캔에서 제외했습니다.\n", a.key, key)
+				continue
+			}
+			canonical := ip.String()
+			if isPublicIP(ip) {
+				if !publicSet[canonical] {
+					publicSet[canonical] = true
+					publicIPs++
+				}
+				for _, h := range a.hostnames {
+					if !hostSet[h] {
+						hostSet[h] = true
+						hosts = append(hosts, h)
+					}
+				}
+				if !o.allowPublic {
+					continue
+				}
+			}
+			existing := byIP[canonical]
+			if existing == nil {
+				existing = &scanAsset{key: canonical}
+				byIP[canonical] = existing
+				resolved = append(resolved, existing)
+			}
+			for _, hostname := range a.hostnames {
+				if !containsString(existing.hostnames, hostname) {
+					existing.hostnames = append(existing.hostnames, hostname)
+				}
+			}
 		}
 	}
 
@@ -311,7 +368,16 @@ func (o *Orchestrator) guardPublicAssets(assets []*scanAsset) []*scanAsset {
 				publicIPs, hostList)
 		}
 	}
-	return kept
+	return resolved
+}
+
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
 }
 
 // summarizeHosts는 호스트명 목록을 요약 문자열로 만든다(너무 많으면 앞 몇 개만 + "외 N개").

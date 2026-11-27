@@ -65,6 +65,24 @@ func (n *NucleiScanner) Scan(ctx context.Context, targets []model.Port) ([]model
 	args = append(args, n.extra...)
 
 	progressf(n.progress, "    - nuclei 실행 (대상 %d개, 템플릿 스캔 중)...\n", len(targets))
+	return n.run(ctx, args, false)
+}
+
+// ScanURLs는 명시적 URL을 argv의 개별 -target 값으로 전달해 nuclei를 실행한다.
+func (n *NucleiScanner) ScanURLs(ctx context.Context, urls []string) ([]model.Vulnerability, error) {
+	if len(urls) == 0 {
+		return nil, nil
+	}
+	args := []string{"-jsonl", "-silent"}
+	for _, target := range urls {
+		args = append(args, "-target", target)
+	}
+	args = append(args, n.extra...)
+	progressf(n.progress, "    - nuclei API 실행 (URL %d개, 템플릿 스캔 중)...\n", len(urls))
+	return n.run(ctx, args, true)
+}
+
+func (n *NucleiScanner) run(ctx context.Context, args []string, strict bool) ([]model.Vulnerability, error) {
 	cmd := exec.CommandContext(ctx, n.binary, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -76,7 +94,13 @@ func (n *NucleiScanner) Scan(ctx context.Context, targets []model.Port) ([]model
 
 	vulns := parseNucleiLines(stdout)
 	// nuclei는 취약점 발견 시 비정상 종료 코드를 반환할 수 있으므로 Wait 오류는 무시한다.
-	_ = cmd.Wait()
+	waitErr := cmd.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strict && waitErr != nil {
+		return nil, fmt.Errorf("nuclei 실행 실패: %w", waitErr)
+	}
 	return vulns, nil
 }
 
