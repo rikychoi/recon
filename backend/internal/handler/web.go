@@ -32,10 +32,11 @@ const contentSecurityPolicy = "default-src 'self'; connect-src 'self'; script-sr
 
 // WebHandler는 loopback 웹 콘솔과 JSON API를 제공한다.
 type WebHandler struct {
-	manager *service.JobManager
-	token   string
-	tmpl    *template.Template
-	static  http.Handler
+	manager            *service.JobManager
+	token              string
+	tmpl               *template.Template
+	static             http.Handler
+	missingActiveTools func() []string
 }
 
 // NewWebHandler는 새 CSRF 토큰을 만들고 웹 핸들러를 생성한다.
@@ -59,7 +60,13 @@ func newWebHandler(manager *service.JobManager, random io.Reader) (*WebHandler, 
 	if err != nil {
 		return nil, err
 	}
-	return &WebHandler{manager: manager, token: base64.RawURLEncoding.EncodeToString(buf), tmpl: tmpl, static: http.FileServer(http.FS(staticFS))}, nil
+	return &WebHandler{
+		manager:            manager,
+		token:              base64.RawURLEncoding.EncodeToString(buf),
+		tmpl:               tmpl,
+		static:             http.FileServer(http.FS(staticFS)),
+		missingActiveTools: service.MissingActiveTools,
+	}, nil
 }
 
 func (h *WebHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -202,6 +209,30 @@ type createJobRequest struct {
 	AllowPublic       bool     `json:"allow_public"`
 	ConfirmActive     bool     `json:"confirm_active"`
 	ConfirmAuthorized bool     `json:"confirm_authorized"`
+	TimeoutSeconds    *int     `json:"timeout_seconds"`
+}
+
+const webTimeoutValidationMessage = "timeout_seconds는 1초 이상 3600초 이하여야 합니다"
+
+func webScanTimeout(mode service.ScanMode, seconds *int) (time.Duration, error) {
+	if seconds == nil {
+		if mode == service.ScanModeActive {
+			return 15 * time.Minute, nil
+		}
+		return 5 * time.Minute, nil
+	}
+	if *seconds < 1 || *seconds > 3600 {
+		return 0, errors.New(webTimeoutValidationMessage)
+	}
+	return time.Duration(*seconds) * time.Second, nil
+}
+
+func activeToolsUnavailableMessage(missing []string) string {
+	items := make([]string, 0, len(missing))
+	for _, tool := range missing {
+		items = append(items, tool+": "+service.InstallHint(tool))
+	}
+	return "필요한 외부 도구가 없습니다: " + strings.Join(items, "; ")
 }
 
 func (h *WebHandler) createJob(w http.ResponseWriter, r *http.Request) {
@@ -213,6 +244,11 @@ func (h *WebHandler) createJob(w http.ResponseWriter, r *http.Request) {
 		body.Mode = string(service.ScanModePassive)
 	}
 	mode := service.ScanMode(body.Mode)
+	timeout, err := webScanTimeout(mode, body.TimeoutSeconds)
+	if err != nil {
+		h.writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error(), map[string]string{"timeout_seconds": err.Error()})
+		return
+	}
 	fields := make(map[string]string)
 	if mode == service.ScanModeActive && !body.ConfirmActive {
 		fields["confirm_active"] = "active 실행 확인이 필요합니다"
@@ -223,10 +259,6 @@ func (h *WebHandler) createJob(w http.ResponseWriter, r *http.Request) {
 	if len(fields) > 0 {
 		h.writeError(w, http.StatusUnprocessableEntity, "validation_failed", "확인 항목이 필요합니다", fields)
 		return
-	}
-	timeout := 5 * time.Minute
-	if mode == service.ScanModeActive {
-		timeout = 15 * time.Minute
 	}
 	req := service.ScanRequest{Target: body.Target, Mode: mode, APIURLs: append([]string(nil), body.APIURLs...), AllowPublic: body.AllowPublic, Timeout: timeout}
 	if err := h.manager.Validate(r.Context(), req); err != nil {
@@ -239,8 +271,8 @@ func (h *WebHandler) createJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if mode == service.ScanModeActive {
-		if missing := service.MissingActiveTools(); len(missing) > 0 {
-			h.writeError(w, http.StatusServiceUnavailable, "tools_unavailable", "필요한 외부 도구가 없습니다: "+strings.Join(missing, ", "), nil)
+		if missing := h.missingActiveTools(); len(missing) > 0 {
+			h.writeError(w, http.StatusServiceUnavailable, "tools_unavailable", activeToolsUnavailableMessage(missing), nil)
 			return
 		}
 	}
@@ -392,13 +424,24 @@ func jobStatus(job service.Job) map[string]any {
 		counts["subdomains"] = len(job.Result.Asset.Subdomains)
 		counts["ports"] = len(job.Result.Asset.Ports)
 		counts["vulnerabilities"] = len(job.Result.Vulnerabilities)
+		counts["api_endpoints"] = len(job.Result.API.Endpoints)
+		counts["api_documents"] = len(job.Result.API.Documents)
+		for _, endpoint := range job.Result.API.Endpoints {
+			if endpoint.Verified {
+				counts["verified_api_endpoints"]++
+			}
+		}
 	}
-	return map[string]any{
+	status := map[string]any{
 		"id": job.ID, "request": job.Request, "state": job.State, "created_at": job.CreatedAt,
 		"started_at": job.StartedAt, "finished_at": job.FinishedAt, "cancel_requested": job.CancelRequested,
 		"phase": job.Phase, "sequence": job.Sequence, "warnings": job.Warnings, "error": job.Error, "counts": counts,
 		"links": map[string]string{"self": "/api/v1/jobs/" + job.ID, "events": "/api/v1/jobs/" + job.ID + "/events", "result": "/api/v1/jobs/" + job.ID + "/result"},
 	}
+	if job.Result != nil {
+		status["api"] = job.Result.API
+	}
+	return status
 }
 
 func (h *WebHandler) cancel(w http.ResponseWriter, id string) {

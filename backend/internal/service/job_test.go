@@ -18,6 +18,7 @@ func (immediateRunner) Run(_ context.Context, req ScanRequest, sink ProgressSink
 	return ScanOutcome{
 		Result: model.ScanResult{
 			Target: req.Target,
+			API:    model.APIInventory{Performed: true, Endpoints: []model.APIEndpoint{{URL: "http://127.0.0.1/v1", Sources: []string{"javascript"}, Evidence: []model.APIEvidence{{Kind: "fetch"}}}}, Documents: []model.APIDocument{{URL: "http://127.0.0.1/openapi.json"}}},
 			Asset: model.Asset{
 				DNSRecords:  []model.DNSRecord{{Type: "A", Name: "a", Value: "127.0.0.1"}},
 				MailServers: []model.MailServer{{Host: "mail"}},
@@ -129,6 +130,9 @@ func TestJobManagerLifecycleAndDeepCopy(t *testing.T) {
 	}
 	job.Result.Asset.Subdomains[0].IPs[0] = "changed"
 	job.Result.Vulnerabilities[0].CVEs[0] = "changed"
+	job.Result.API.Endpoints[0].Sources[0] = "changed"
+	job.Result.API.Endpoints[0].Evidence[0].Kind = "changed"
+	job.Result.API.Documents[0].URL = "changed"
 	job.Request.APIURLs[0] = "changed-again"
 	job.Warnings[0].Message = "changed"
 	again, _ := m.Get(job.ID)
@@ -137,6 +141,9 @@ func TestJobManagerLifecycleAndDeepCopy(t *testing.T) {
 	}
 	if again.Result.Vulnerabilities[0].CVEs[0] != "CVE-2026-0001" || again.Request.APIURLs[0] != "http://127.0.0.1" || again.Warnings[0].Message != "경고" {
 		t.Fatal("중첩 요청/결과/경고 복사본이 외부 변경에 오염되었다")
+	}
+	if again.Result.API.Endpoints[0].Sources[0] != "javascript" || again.Result.API.Endpoints[0].Evidence[0].Kind != "fetch" || again.Result.API.Documents[0].URL != "http://127.0.0.1/openapi.json" {
+		t.Fatal("API 인벤토리 복사본이 외부 변경에 오염되었다")
 	}
 	if _, err := m.Cancel(job.ID); err != ErrJobConflict {
 		t.Fatalf("완료 작업 취소 오류 = %v", err)

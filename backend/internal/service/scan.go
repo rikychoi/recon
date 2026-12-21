@@ -166,9 +166,19 @@ func (r *DefaultScanRunner) Run(parent context.Context, req ScanRequest, sink Pr
 	}
 
 	outcome := ScanOutcome{Result: result, Warnings: append([]ScanWarning(nil), plan.Warnings...)}
-	if len(req.APIURLs) > 0 && plan.API != nil {
-		pub.event("api-scan", "info", "명시적 API URL 점검 시작")
-		vulns, apiErr := plan.API.ScanURLs(ctx, req.APIURLs)
+	if req.Mode == ScanModeActive && plan.Discovery != nil {
+		pub.event("api-discovery", "info", "HTML/JavaScript/OpenAPI 근거 수집 시작")
+		inventory, warnings := plan.Discovery.Discover(ctx, req, outcome.Result.Asset, req.APIURLs)
+		outcome.Result.API = inventory
+		outcome.Warnings = append(outcome.Warnings, warnings...)
+		if err := ctx.Err(); err != nil {
+			return ScanOutcome{}, err
+		}
+	}
+	apiTargets := nucleiAPIURLs(req.APIURLs, outcome.Result.API.Endpoints)
+	if len(apiTargets) > 0 && plan.API != nil {
+		pub.event("api-scan", "info", "검증된 API URL 점검 시작")
+		vulns, apiErr := plan.API.ScanURLs(ctx, apiTargets)
 		if apiErr != nil {
 			if err := ctx.Err(); err != nil {
 				return ScanOutcome{}, err
@@ -191,6 +201,40 @@ func (r *DefaultScanRunner) Run(parent context.Context, req ScanRequest, sink Pr
 	outcome.Result.FinishedAt = r.now()
 	pub.event("complete", "info", "점검 완료")
 	return outcome, nil
+}
+
+func nucleiAPIURLs(explicit []string, endpoints []model.APIEndpoint) []string {
+	verified := make(map[string]string)
+	for _, endpoint := range endpoints {
+		if !endpoint.Verified || hasAPIPlaceholder(endpoint.URL) {
+			continue
+		}
+		if canonical, err := canonicalAPIURL(endpoint.URL); err == nil {
+			verified[canonical] = canonical
+		}
+	}
+	seen := make(map[string]bool)
+	out := make([]string, 0, 50)
+	add := func(raw string) {
+		canonical, err := canonicalAPIURL(raw)
+		if err != nil || verified[canonical] == "" || seen[canonical] || len(out) >= 50 {
+			return
+		}
+		seen[canonical] = true
+		out = append(out, verified[canonical])
+	}
+	for _, raw := range explicit {
+		add(raw)
+	}
+	for _, endpoint := range endpoints {
+		if containsString(endpoint.Sources, "explicit") {
+			add(endpoint.URL)
+		}
+	}
+	for _, endpoint := range endpoints {
+		add(endpoint.URL)
+	}
+	return out
 }
 
 type progressPublisher struct {

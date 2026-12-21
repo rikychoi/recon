@@ -2,3 +2,4 @@
 body { margin: 0; } main { max-width: 56rem; margin: 2rem auto; padding: 0 1rem; }
 form { display: grid; gap: 1rem; } label { display: grid; gap: .35rem; } textarea { min-height: 7rem; }
 button, input, select, textarea { font: inherit; padding: .5rem; } pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.api-inventory, .api-inventory ul, .api-inventory li { min-width: 0; overflow-wrap: anywhere; }

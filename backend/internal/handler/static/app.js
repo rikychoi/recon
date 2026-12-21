@@ -23,6 +23,8 @@
         allow_public: data.has('allow_public'), confirm_active: data.has('confirm_active'),
         confirm_authorized: data.has('confirm_authorized')
       };
+      const timeoutSeconds = String(data.get('timeout_seconds') || '').trim();
+      if (timeoutSeconds !== '') body.timeout_seconds = Number(timeoutSeconds);
       const message = document.getElementById('form-message');
       try {
         const payload = await requestJSON('/api/v1/jobs', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Recon-CSRF-Token': token}, body: JSON.stringify(body)});
@@ -47,6 +49,23 @@
     try {
       const job = await requestJSON(`/api/v1/jobs/${jobID}`);
       state.textContent = job.state;
+      const counts = document.getElementById('api-counts');
+      const documents = document.getElementById('api-documents');
+      const endpoints = document.getElementById('api-endpoints');
+      if (counts && job.api) {
+        counts.textContent = `엔드포인트 ${job.counts?.api_endpoints || 0}개 (검증 ${job.counts?.verified_api_endpoints || 0}개), 문서 ${job.counts?.api_documents || 0}개`;
+        documents.replaceChildren(...(job.api.documents || []).map((item) => {
+          const li = document.createElement('li');
+          li.textContent = `${item.url} — ${item.format}/${item.parse_status}${item.version ? ` (${item.version})` : ''}`;
+          return li;
+        }));
+        endpoints.replaceChildren(...(job.api.endpoints || []).map((item) => {
+          const li = document.createElement('li');
+          const evidence = (item.evidence || []).map((entry) => `${entry.kind} @ ${entry.document_url} [${entry.locator}]: ${entry.observed_value}`).join(', ');
+          li.textContent = `${item.method} ${item.url} — ${item.verification}/${item.confidence}${evidence ? ` — ${evidence}` : ''}`;
+          return li;
+        }));
+      }
       if (terminalStates.has(job.state)) stopPolling();
     } catch (error) {
       state.textContent = `상태 조회 실패: ${errorMessage(error, '요청 실패')}`;

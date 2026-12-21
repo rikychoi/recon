@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,6 +30,32 @@ func (webValidationRunner) Validate(context.Context, service.ScanRequest) error 
 }
 func (webValidationRunner) Run(context.Context, service.ScanRequest, service.ProgressSink) (service.ScanOutcome, error) {
 	panic("validation 실패 후 Run이 호출되면 안 됨")
+}
+
+type webRecordingRunner struct {
+	mu        sync.Mutex
+	validated []service.ScanRequest
+}
+
+func (r *webRecordingRunner) Validate(_ context.Context, req service.ScanRequest) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.validated = append(r.validated, req)
+	return nil
+}
+
+func (*webRecordingRunner) Run(_ context.Context, req service.ScanRequest, _ service.ProgressSink) (service.ScanOutcome, error) {
+	return service.ScanOutcome{Result: model.ScanResult{Target: req.Target}}, nil
+}
+
+func (r *webRecordingRunner) lastValidated(t *testing.T) service.ScanRequest {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.validated) == 0 {
+		t.Fatal("검증된 요청이 없다")
+	}
+	return r.validated[len(r.validated)-1]
 }
 
 func newWebTestHandler(t *testing.T) (*WebHandler, *service.JobManager) {
@@ -123,6 +150,134 @@ func TestWebCreateAndResult(t *testing.T) {
 	h.ServeHTTP(w, request(http.MethodGet, "http://127.0.0.1:8080/api/v1/jobs/"+created.ID+"/result?format=text", ""))
 	if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/plain") || !strings.Contains(w.Header().Get("Content-Disposition"), ".txt") {
 		t.Fatalf("text result status=%d headers=%v", w.Code, w.Header())
+	}
+}
+
+func TestWebCreateTimeoutDefaultsAndBounds(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want time.Duration
+	}{
+		{"passive 생략", `{"target":"127.0.0.1","mode":"passive"}`, 300 * time.Second},
+		{"passive null", `{"target":"127.0.0.1","mode":"passive","timeout_seconds":null}`, 300 * time.Second},
+		{"active 생략", `{"target":"127.0.0.1","mode":"active","confirm_active":true,"confirm_authorized":true}`, 900 * time.Second},
+		{"active null", `{"target":"127.0.0.1","mode":"active","confirm_active":true,"confirm_authorized":true,"timeout_seconds":null}`, 900 * time.Second},
+		{"최솟값", `{"target":"127.0.0.1","mode":"passive","timeout_seconds":1}`, time.Second},
+		{"최댓값", `{"target":"127.0.0.1","mode":"passive","timeout_seconds":3600}`, time.Hour},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runner := &webRecordingRunner{}
+			h, manager := newWebTestHandlerWithRunner(t, runner, service.WithJobRetention(time.Hour, time.Hour))
+			defer manager.Close()
+			h.missingActiveTools = func() []string { return nil }
+			r := request(http.MethodPost, "http://127.0.0.1:8080/api/v1/jobs", tt.body)
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("X-Recon-CSRF-Token", h.token)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != http.StatusAccepted {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+			var created struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+				t.Fatal(err)
+			}
+			if got := runner.lastValidated(t).Timeout; got != tt.want {
+				t.Fatalf("timeout=%s want=%s", got, tt.want)
+			}
+			job, err := manager.Get(created.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if job.Request.Timeout != tt.want {
+				t.Fatalf("job timeout=%s want=%s", job.Request.Timeout, tt.want)
+			}
+		})
+	}
+}
+
+func TestWebCreateRejectsInvalidTimeout(t *testing.T) {
+	h, manager := newWebTestHandler(t)
+	defer manager.Close()
+	for _, seconds := range []string{"0", "-1", "3601"} {
+		t.Run(seconds, func(t *testing.T) {
+			body := `{"target":"127.0.0.1","mode":"passive","timeout_seconds":` + seconds + `}`
+			r := request(http.MethodPost, "http://127.0.0.1:8080/api/v1/jobs", body)
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("X-Recon-CSRF-Token", h.token)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+			var payload struct {
+				Error struct {
+					Code    string            `json:"code"`
+					Message string            `json:"message"`
+					Fields  map[string]string `json:"fields"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload.Error.Code != "validation_failed" || payload.Error.Message != webTimeoutValidationMessage || payload.Error.Fields["timeout_seconds"] != webTimeoutValidationMessage {
+				t.Fatalf("오류 응답=%+v", payload.Error)
+			}
+		})
+	}
+}
+
+func TestWebCreateRejectsMalformedTimeout(t *testing.T) {
+	h, manager := newWebTestHandler(t)
+	defer manager.Close()
+	for _, value := range []string{`"10"`, "1.5", "9223372036854775808"} {
+		t.Run(value, func(t *testing.T) {
+			body := `{"target":"127.0.0.1","mode":"passive","timeout_seconds":` + value + `}`
+			r := request(http.MethodPost, "http://127.0.0.1:8080/api/v1/jobs", body)
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("X-Recon-CSRF-Token", h.token)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"code":"malformed_json"`) {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestWebActiveToolsUnavailableIncludesInstallHints(t *testing.T) {
+	h, manager := newWebTestHandler(t)
+	defer manager.Close()
+	missing := []string{"nmap", "nuclei", "msfconsole"}
+	h.missingActiveTools = func() []string { return append([]string(nil), missing...) }
+	r := request(http.MethodPost, "http://127.0.0.1:8080/api/v1/jobs", `{"target":"127.0.0.1","mode":"active","confirm_active":true,"confirm_authorized":true}`)
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-Recon-CSRF-Token", h.token)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var payload struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Error.Code != "tools_unavailable" {
+		t.Fatalf("code=%q", payload.Error.Code)
+	}
+	for _, tool := range missing {
+		if !strings.Contains(payload.Error.Message, tool) || !strings.Contains(payload.Error.Message, service.InstallHint(tool)) {
+			t.Errorf("%s 설치 안내 누락: %q", tool, payload.Error.Message)
+		}
 	}
 }
 
@@ -329,13 +484,26 @@ func TestStaticAppHasFetchFailureRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	script := string(data)
-	for _, required := range []string{"requestJSON", "작업 생성 실패", "상태 조회 실패", "취소 실패", "setInterval(renderStatus, 2000)", "textContent"} {
+	for _, required := range []string{"requestJSON", "작업 생성 실패", "상태 조회 실패", "취소 실패", "setInterval(renderStatus, 2000)", "textContent", "timeoutSeconds !== ''", "body.timeout_seconds = Number(timeoutSeconds)"} {
 		if !strings.Contains(script, required) {
 			t.Errorf("app.js 복구 계약 누락: %q", required)
 		}
 	}
 	if strings.Contains(script, "innerHTML") {
 		t.Fatal("app.js가 innerHTML을 사용함")
+	}
+}
+
+func TestWebIndexHasTimeoutInputAndDefaults(t *testing.T) {
+	data, err := webAssets.ReadFile("templates/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(data)
+	for _, required := range []string{`type="number"`, `name="timeout_seconds"`, `min="1"`, `max="3600"`, `step="1"`, "passive는 300초", "active는 900초"} {
+		if !strings.Contains(page, required) {
+			t.Errorf("timeout UI 계약 누락: %q", required)
+		}
 	}
 }
 
@@ -356,5 +524,52 @@ func TestWebRejectsUnknownJSONAndCSRF(t *testing.T) {
 	h.ServeHTTP(w, r)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("unknown field status = %d", w.Code)
+	}
+}
+
+func TestJobStatusIncludesAPIInventoryCounts(t *testing.T) {
+	job := service.Job{Result: &model.ScanResult{API: model.APIInventory{
+		Performed: true,
+		Documents: []model.APIDocument{{URL: "http://example.test/openapi.json"}},
+		Endpoints: []model.APIEndpoint{{URL: "http://example.test/v1", Verified: true}, {URL: "http://example.test/v2"}},
+	}}}
+	status := jobStatus(job)
+	counts, ok := status["counts"].(map[string]int)
+	if !ok || counts["api_endpoints"] != 2 || counts["verified_api_endpoints"] != 1 || counts["api_documents"] != 1 {
+		t.Fatalf("counts = %#v", status["counts"])
+	}
+	api, ok := status["api"].(model.APIInventory)
+	if !ok || !api.Performed {
+		t.Fatalf("api = %#v", status["api"])
+	}
+}
+
+func TestAPIInventoryRenderingUsesTextContentAndCSP(t *testing.T) {
+	script, err := webAssets.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(script)
+	if !strings.Contains(text, "li.textContent") || strings.Contains(text, "innerHTML") {
+		t.Fatalf("API inventory rendering is not text-only: %q", text)
+	}
+	css, err := webAssets.ReadFile("static/style.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobTemplate, err := webAssets.ReadFile("templates/job.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(css), ".api-inventory") || !strings.Contains(string(css), "overflow-wrap: anywhere") || !strings.Contains(string(css), "min-width: 0") || !strings.Contains(string(jobTemplate), `class="api-inventory"`) {
+		t.Fatalf("API inventory wrapping contract missing: css=%q template=%q", css, jobTemplate)
+	}
+	h, manager := newWebTestHandler(t)
+	defer manager.Close()
+	r := request(http.MethodGet, "http://127.0.0.1:8080/", "")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if got := w.Header().Get("Content-Security-Policy"); got != contentSecurityPolicy || !strings.Contains(got, "script-src 'self'") {
+		t.Fatalf("CSP = %q", got)
 	}
 }

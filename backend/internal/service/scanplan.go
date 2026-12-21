@@ -11,6 +11,7 @@ import (
 type ScanPlan struct {
 	Orchestrator *Orchestrator
 	API          APIScanner
+	Discovery    APIDiscoverer
 	Enricher     Enricher
 	Warnings     []ScanWarning
 
@@ -102,6 +103,7 @@ func (b *DefaultScanPlanBuilder) Build(ctx context.Context, req ScanRequest, pro
 		}
 		vuln = NewMultiScanner(nuclei, msf)
 		plan.API = &validatedAPIScanner{scanner: nuclei, resolver: netDefaultResolver{}, request: req}
+		plan.Discovery = NewAPICollector()
 		enricher := NewCVEEnricher(nil, false)
 		enricher.SetProgress(progress)
 		plan.Enricher = enricher

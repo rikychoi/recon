@@ -623,6 +623,12 @@ func cloneResult(result model.ScanResult) model.ScanResult {
 	for i := range result.Vulnerabilities {
 		result.Vulnerabilities[i].CVEs = append([]string(nil), result.Vulnerabilities[i].CVEs...)
 	}
+	result.API.Documents = append([]model.APIDocument(nil), result.API.Documents...)
+	result.API.Endpoints = append([]model.APIEndpoint(nil), result.API.Endpoints...)
+	for i := range result.API.Endpoints {
+		result.API.Endpoints[i].Sources = append([]string(nil), result.API.Endpoints[i].Sources...)
+		result.API.Endpoints[i].Evidence = append([]model.APIEvidence(nil), result.API.Endpoints[i].Evidence...)
+	}
 	return result
 }
 

@@ -1,6 +1,6 @@
 # 웹 콘솔 및 스캔 모드 단순화 계획
 
-> **상태: P1-P3 구현 완료 / P4 보류**
+> **상태: P1-P3 및 웹 기능 동등성 변경 구현 완료 / P4 보류**
 >
 > 이 문서는 승인된 P1-P3 설계와 기능 변경의 구현 기록입니다. 현재 사용법은
 > `backend/README.md`를 기준으로 하며, P4 항목만 향후 별도 승인 대상입니다.
@@ -28,7 +28,8 @@ CLI와 웹 사이에서 달라질 수 있습니다. 따라서 먼저 `passive`/`
 
 - 사용자가 선택하는 스캔 기능을 `passive` 또는 `active` 두 모드로 제한합니다.
 - CLI와 웹 콘솔이 같은 `ScanRequest`, `ScanRunner`, `ScanPlanBuilder`를 사용합니다.
-- 명시적으로 입력한 API URL을 active 모드에서 nuclei로 점검할 수 있는 별도 경계를 둡니다.
+- active 모드에서 노출된 HTML·JavaScript·OpenAPI JSON 근거로 API 인벤토리를 만들고, 실제
+  응답이 관찰된 구체적 URL만 별도 nuclei 경계로 전달합니다.
 - 웹 요청은 비동기 작업으로 실행하고 상태, 진행 상황, 취소, 결과 다운로드를 제공합니다.
 - 현재 `ScanResult`와 text/JSON 보고서 흐름을 가능한 한 유지합니다.
 - 기본 안전장치, 실행 상한, 취소 전파와 테스트 기준을 구현 전에 명시합니다.
@@ -36,7 +37,7 @@ CLI와 웹 사이에서 달라질 수 있습니다. 따라서 먼저 `passive`/`
 ### 비목표
 
 - 이 문서 단계에서 Go 코드, CLI 동작, 결과 스키마 또는 의존성을 변경하지 않습니다.
-- 1단계 API 점검에서 OpenAPI/Swagger 문서를 수집하거나 엔드포인트를 자동 생성하지 않습니다.
+- OpenAPI/Swagger는 노출된 JSON 문서만 제한적으로 수집하며 YAML은 기록만 하고 해석하지 않습니다.
 - 원격 바인딩, 다중 사용자, 인증, TLS 종료, 영구 저장소를 제공하지 않습니다.
 - Metasploit exploit 실행 경로를 새 모드나 웹에 노출하지 않습니다.
 - 별도 SPA와 JavaScript 빌드 체인을 도입하지 않습니다.
@@ -167,22 +168,26 @@ handshake가 발생할 수 있으므로 **완전한 비접촉(contactless) 모�
 - `nmap -sV`
 - nuclei 취약점 점검
 - 제품별 Metasploit 모듈 검색과 `check`만 수행하는 `MSFSearch`
-- 명시적으로 입력한 API URL에 대한 별도 `APIScanner`/nuclei 점검
+- 노출된 HTML·JavaScript·OpenAPI JSON의 제한된 API 근거 탐색
+- 명시적 시드 우선으로 실제 응답이 관찰된 구체적 URL에 대한 `APIScanner`/nuclei 점검
 
 실제 exploit을 실행할 수 있었던 `MetasploitScanner` 구현과 production 경로는 제거했습니다. 웹에서는
 `confirm_active`와 `confirm_authorized`가 모두 참이어야 active 작업을 생성합니다.
 
-### API 점검 1단계
+### API 근거 탐색
 
-- 입력은 반복 가능한 **명시적 절대 HTTP(S) URL/경로**만 받습니다.
+- 입력은 선택적인 반복 가능 **명시적 절대 HTTP(S) URL/경로 시드**를 받습니다.
 - API URL은 active 모드에서만 허용합니다. passive와 함께 입력하면 검증 오류로 거부합니다.
-- OpenAPI 문서 수집, 사양 해석, 경로 자동 확장은 하지 않습니다.
+- 같은 origin의 HTML과 JavaScript를 제한적으로 수집하고 정적 문자열 근거만 분석합니다.
+- Swagger 2와 OpenAPI 3.0/3.1 JSON을 해석하며 YAML은 unsupported로 기록합니다.
+- 구체적인 GET 후보만 확인합니다. 비 GET 동작, template 경로, 404/410은 nuclei로 넘기지 않습니다.
 - URL의 호스트는 대상과 같거나 같은 대상의 서브도메인이어야 합니다.
 - userinfo(`user:pass@host`)와 fragment(`#...`)가 있는 URL은 거부합니다.
 - URL이 해석한 IP에도 기존 공인 IP 가드를 적용합니다. 공인 대상은 `allow_public`과 권한 확인이
   모두 있어야 합니다.
-- redirect 추적 옵션을 추가하지 않고, 제출 검증과 nuclei 실행 직전에 DNS를 확인합니다.
-  외부 nuclei가 다시 해석하거나 템플릿이 추가 요청을 만들 수 있으므로 IP 고정을 주장하지 않습니다.
+- 수집 redirect는 같은 승인 origin에서 최대 3회 수동 검증합니다. DNS 주소 클래스는 매 요청 전
+  재확인하고 검증된 IP로 연결하되 Host/TLS SNI는 유지합니다. nuclei 실행 직전에도 다시
+  검증하지만 외부 nuclei 자체의 DNS pinning은 주장하지 않습니다.
 
 ### 공개 실행 입력의 직교성
 
@@ -237,6 +242,9 @@ queued ──> running ──> succeeded
 | passive timeout | 5분 | 초과 시 context 취소 |
 | active timeout | 15분 | 초과 시 context 취소 |
 
+웹의 `timeout_seconds`가 생략되거나 JSON `null`이면 위 기본값을 적용합니다. 명시값은
+1~3600초 정수만 허용하고 `ScanRequest.Timeout`으로 변환합니다.
+
 영구 저장과 재시작 복구는 P4 결정 전까지 제공하지 않습니다.
 
 ## 7. 웹 화면과 HTTP 경로
@@ -256,7 +264,7 @@ queued ──> running ──> succeeded
 
 | 메서드/경로 | 용도 | 주요 응답 |
 | --- | --- | --- |
-| `POST /api/v1/jobs` | 작업 생성 | `202 Accepted`, `422`, `429` |
+| `POST /api/v1/jobs` | 작업 생성 | `202 Accepted`, `422`, `429`, `503` |
 | `GET /api/v1/jobs` | 최근 작업 조회 | `200 OK` |
 | `GET /api/v1/jobs/{id}` | 상태·요약 조회 | `200 OK`, `404` |
 | `GET /api/v1/jobs/{id}/events` | SSE 진행 구독 | `200 OK`, `404` |
@@ -270,6 +278,7 @@ queued ──> running ──> succeeded
   "target": "example.com",
   "mode": "active",
   "api_urls": ["https://api.example.com/v1/health"],
+  "timeout_seconds": 900,
   "allow_public": true,
   "confirm_active": true,
   "confirm_authorized": true
@@ -281,6 +290,7 @@ queued ──> running ──> succeeded
 - `409`: 현재 작업 상태와 요청이 충돌함
 - `422`: target/mode/API URL/확인 값이 유효하지 않음
 - `429`: 대기열 상한 초과
+- `503`: active 필수 도구가 누락됨(도구별 수동 설치 안내 포함)
 
 오류 응답은 `{error:{code,message,fields?}}`이며 목록은 `limit`(기본 20, 최대 100)을 사용합니다.
 SSE 이벤트와 다운로드 헤더는 위 API 계약에 따라 구현되었습니다.
@@ -297,8 +307,8 @@ SSE 이벤트와 다운로드 헤더는 위 API 계약에 따라 구현되었습
 - 어떠한 모드나 API에도 exploit 경로를 두지 않습니다.
 - 외부 명령은 `exec.CommandContext`와 분리된 argv로만 실행합니다. shell command 문자열을
   조립하지 않습니다.
-- 웹은 외부 도구를 자동 설치하지 않고 `sudo`를 사용하지 않습니다. 누락된 도구는 명시적
-  사전 점검 오류로 보고합니다.
+- 웹은 외부 도구를 자동 설치하지 않고 `sudo`를 사용하지 않습니다. 누락된 도구는 도구명과
+  수동 설치 안내를 포함한 명시적 사전 점검 오류로 보고합니다.
 - 동시 실행, 큐, 이벤트 buffer, 결과 보관, 요청 본문 크기와 timeout을 제한합니다.
 - 취소와 timeout은 모든 자식 프로세스와 세션 정리 경로에 전파합니다.
 
@@ -313,9 +323,9 @@ SSE 이벤트와 다운로드 헤더는 위 API 계약에 따라 구현되었습
 | P1 | 공유 `ScanRunner`/`ScanPlanBuilder` 추출 | 완료 |
 | P2 | passive/active, API URL, exploit 경로 제거 구현 | 승인·완료 |
 | P3 | 웹/작업 관리자/SSE/취소/다운로드 구현 | 승인·완료 |
-| P4 | 필요할 때만 영속화, OpenAPI, 원격 다중 사용자 인증/TLS, SPA 검토 | 각각 별도 설계와 승인 |
+| P4 | 필요할 때만 영속화, 원격 다중 사용자 인증/TLS, SPA 검토 | 각각 별도 설계와 승인 |
 
-P1-P3의 최종 계약과 아래 네 기능 변경은 구현 전에 사용자 승인을 받았습니다. 이후 변경은
+P1-P3의 최종 계약과 아래 여섯 기능 변경은 구현 전에 사용자 승인을 받았습니다. 이후 변경은
 현재 공개 계약을 기준으로 다시 호환성과 영향을 검토합니다.
 
 ## 10. 구현 승인 기준
@@ -323,7 +333,7 @@ P1-P3의 최종 계약과 아래 네 기능 변경은 구현 전에 사용자 �
 - CLI와 웹이 같은 `ScanRequest`, `ScanRunner`, `ScanPlanBuilder`와 스캔 계획을 사용합니다.
 - 웹이 CLI를 실행하거나 CLI 출력을 파싱하지 않습니다.
 - passive가 포트, nuclei, MSF, API HTTP 능동 점검을 수행하지 않습니다.
-- active가 정확히 passive + `nmap -sV` + nuclei + MSFSearch `check` + 명시적 API URL 점검만
+- active가 정확히 passive + `nmap -sV` + 제한된 API 근거 탐색 + nuclei + MSFSearch `check`
   수행합니다.
 - production 진입점에서 exploit 실행이 불가능합니다.
 - 웹은 loopback 전용이며 새 Go/JS 의존성이 없습니다.
@@ -334,7 +344,7 @@ P1-P3의 최종 계약과 아래 네 기능 변경은 구현 전에 사용자 �
 
 ## 11. 승인·구현된 기능 변경 기록
 
-다음 네 항목은 모두 공개 후 승인되어 P1-P3에서 구현되었습니다. 아래 원문은 변경 근거와
+다음 여섯 항목은 모두 공개 후 승인되어 P1-P3에서 구현되었습니다. 아래 원문은 변경 근거와
 되돌리기 방법을 보존하기 위한 기록입니다.
 
 ### 변경 1: CLI 상세 기능 플래그를 passive/active 모드로 단순화
@@ -351,18 +361,20 @@ ALTERNATIVES : 기존 플래그 유지, 기능별 preset 추가, 설정 파일 �
 REVERT   : mode 해석과 deprecation을 제거하고 이전 `Options` 및 `buildOrchestrator`의 기능별 플래그 조립을 복원한다.
 ```
 
-### 변경 2: active 모드의 명시적 API URL 점검 추가
+### 변경 2: active 모드의 근거 기반 API 탐색과 URL 점검 추가
+
+> 이 초기 명시 URL 전용 계약은 현재의 근거 기반 자동 탐색 계약으로 확장되어 구현되었습니다.
 
 ```text
-WHAT     : 사용자가 반복 입력한 절대 HTTP(S) URL을 active에서 별도 `APIScanner`가 nuclei로 점검한다. 기존 JSON `ScanResult` 스키마는 유지한다.
-BEFORE   : API URL/경로 전용 입력과 `APIScanner`가 없으며 도메인/발견 자산 중심 흐름만 존재한다. 예: `/v1/health` 하나만 명시해 점검할 수 없다.
-AFTER    : 예: 대상 `example.com`과 `https://api.example.com/v1/health`를 active 요청에 함께 주면 검증을 통과한 URL만 nuclei API 단계가 점검하고 취약점을 기존 결과에 취합한다. URL이 없으면 기존 도메인 active 계획만 수행한다.
-WHY      : 자동 탐색 범위를 무제한으로 넓히지 않고 사용자가 권한을 가진 구체적 API 경로를 점검하기 위해 필요하다.
-SCOPE    : CLI/웹 입력 검증, `ScanRequest`, `ScanPlanBuilder`, 새 `APIScanner`/`nuclei_api.go`, runner 결과 취합, URL·공인 IP 가드 테스트와 문서가 영향을 받는다. `ScanResult` 소비자는 스키마 변경 없이 추가 vulnerability 항목을 받을 수 있다.
-COMPAT   : API URL을 주지 않는 기존 실행에는 추가 요청이 없어 하위 호환된다. 결과 스키마는 유지하지만 active 실행의 결과 건수·시간·네트워크 요청은 API URL 입력 시 증가한다.
-MIGRATION: API 점검 사용자는 대상과 같은 도메인/서브도메인의 절대 HTTP(S) URL을 반복 지정하고 active 및 권한 확인을 사용한다. 기존 사용자는 변경이 필요 없다.
-ALTERNATIVES : OpenAPI 즉시 수집, 기존 `VulnerabilityScanner`에 URL 의미 추가, 사용자가 nuclei를 별도 실행하는 방식을 비교했다. OpenAPI는 범위·보안 검증이 커서 보류하고, 기존 인터페이스 확장은 포트와 URL 의미를 섞으며, 별도 실행은 결과 취합을 잃으므로 분리된 `APIScanner`를 선택했다.
-REVERT   : API URL 입력과 `APIScanner` 계획/취합을 제거한다. 도메인 기반 active/passive 결과 경로는 유지한다.
+WHAT     : active에서 승인된 origin의 HTML·JavaScript·OpenAPI JSON 근거를 제한적으로 수집하고, 관찰된 구체적 GET URL만 별도 `APIScanner`를 통해 nuclei에 전달한다. 명시 URL은 선택적 우선 시드다.
+BEFORE   : API URL/경로 전용 입력과 자동 근거 수집이 없으며 도메인/발견 자산 중심 흐름만 존재했다.
+AFTER    : 예: active 대상의 HTML이 JavaScript와 OpenAPI 문서를 노출하면 bounded collector가 후보·문서·근거를 `ScanResult.api`에 기록한다. 404/410, template, 비 GET 후보는 nuclei에 전달하지 않는다.
+WHY      : 고정 API 경로명이나 무제한 wordlist 대신 대상이 실제로 노출한 근거만으로 API 인벤토리를 만들기 위해 필요하다.
+SCOPE    : CLI/웹 입력 검증, `ScanResult`, formatter, 작업 복사, 웹 결과, `ScanPlanBuilder`, collector, `APIScanner`, runner 결과 취합과 안전성 테스트가 영향을 받는다.
+COMPAT   : CLI 입력은 호환되지만 active의 요청량·시간·결과가 증가하고 JSON 결과에 additive `api` 필드가 생긴다. 엄격한 unknown-field 소비자는 새 필드를 허용해야 한다.
+MIGRATION: 기존 호출자는 변경이 없다. 선택 시드는 대상 또는 서브도메인의 절대 HTTP(S) URL로 계속 지정할 수 있으며, 결과 소비자는 `api.performed`를 확인한다.
+ALTERNATIVES : 고정 경로 wordlist, 외부 crawler, OpenAPI 전용 탐색을 비교했다. 실제 노출 근거가 없는 요청을 늘리거나 별도 실행 정책을 만들지 않도록 bounded in-process collector를 선택했다.
+REVERT   : collector와 `ScanResult.api`, 웹/formatter 표시, 자동 발견 URL의 nuclei 전달을 제거하고 명시 URL 전용 경계로 되돌린다.
 ```
 
 ### 변경 3: 공개 exploit 실행 경로 제거
@@ -393,13 +405,42 @@ ALTERNATIVES : 별도 SPA, 웹의 CLI shell-out, 동기 HTTP 요청을 비교했
 REVERT   : `cmd/recon-web`, web handler/assets와 job/event 모듈을 제거한다. 공유 `ScanRunner`가 동작 보존 경계라면 CLI는 그대로 유지할 수 있다.
 ```
 
+### 변경 5: 웹 스캔 timeout 입력 추가
+
+```text
+WHAT     : 웹 폼과 `POST /api/v1/jobs`에 선택적 nullable 정수 `timeout_seconds`를 추가하고 1~3600초를 `ScanRequest.Timeout`으로 전달한다.
+BEFORE   : 예: active 웹 요청은 사용자가 제한 시간을 지정할 수 없고 항상 900초를 사용한다. passive는 항상 300초를 사용한다.
+AFTER    : 같은 요청에 `"timeout_seconds": 60`을 주면 60초 제한을 사용한다. 필드를 생략하거나 `null`로 보내면 기존처럼 passive 300초, active 900초를 사용한다. 0, 음수, 3601 이상은 `422 validation_failed`, 문자열·소수·정수 overflow는 `400 malformed_json`이다.
+WHY      : CLI에서 제공하는 실사용 timeout 제어를 공유 `ScanRequest` 경계를 유지한 채 웹에서도 제공하기 위해 필요하다.
+SCOPE    : `internal/handler/web.go`, `internal/handler/web_test.go`, `internal/handler/templates/index.html`, `internal/handler/static/app.js`, 웹 API/폼 사용자와 운영 문서가 영향을 받는다.
+COMPAT   : 기존 필드 없는 요청과 `null` 요청은 같은 기본값을 사용하므로 하위 호환된다. 새 명시값을 보내는 호출자만 작업 실행 시간이 달라진다.
+MIGRATION: 기존 호출자는 변경이 없다. 제한 시간이 필요하면 1~3600 범위의 정수 초를 보내며, 기존 `request.timeout` 응답 형식은 그대로 읽는다.
+ALTERNATIVES : 고정 기본값 유지, duration 문자열 수용, 공용 `ScanRequest` 스키마 변경을 비교했다. 고정값은 기능 동등성을 충족하지 않고 문자열은 새 파싱 계약을 만들며 공용 스키마 변경은 불필요해 웹 어댑터의 정수 초 필드를 선택했다.
+REVERT   : 웹의 `timeout_seconds` 필드·폼·JavaScript 직렬화·검증을 제거하고 모드별 고정 300/900초 설정으로 복원한다.
+```
+
+### 변경 6: active 누락 도구 수동 설치 안내 추가
+
+```text
+WHAT     : active 도구 누락 `503 tools_unavailable` 메시지에 각 누락 도구 이름과 `service.InstallHint`의 수동 설치 안내를 포함한다.
+BEFORE   : 예: nmap과 nuclei가 없으면 메시지는 `필요한 외부 도구가 없습니다: nmap, nuclei`처럼 이름만 제공한다.
+AFTER    : 같은 응답은 `tools_unavailable` 코드와 JSON 구조를 유지하면서 nmap과 nuclei 각각의 수동 설치 안내를 안전한 텍스트로 제공한다. 웹은 설치 명령이나 `InstallTool`을 실행하지 않는다.
+WHY      : 웹 사용자가 CLI의 도구 준비 안내와 동등한 문제 해결 정보를 받되 웹 서버의 설치 권한 경계를 유지하기 위해 필요하다.
+SCOPE    : `internal/handler/web.go`, `internal/handler/web_test.go`, 오류 메시지를 표시하는 웹 사용자와 운영 문서가 영향을 받는다.
+COMPAT   : HTTP 상태, 오류 코드와 JSON 구조는 유지되어 구조화된 호출자는 하위 호환된다. 사람이 읽는 `message` 문자열만 더 구체적으로 바뀐다.
+MIGRATION: 구조화된 호출자는 변경이 없다. 메시지 전체를 문자열 일치로 비교하던 호출자는 `error.code`를 사용해야 한다.
+ALTERNATIVES : 웹 자동 설치, 설치 버튼/API, 도구 이름만 유지하는 방식을 비교했다. 자동 설치 표면은 권한·명령 실행 위험을 늘리고 이름만으로는 준비 방법이 부족해 텍스트 안내만 추가했다.
+REVERT   : 도구별 `InstallHint` 결합을 제거하고 기존 누락 도구 이름 목록 메시지로 복원한다.
+```
+
 ## 12. 보류 결정과 잔여 위험
 
 ### P1-P3에서 확정된 결정
 
 - 최종 `ScanRequest`, 진행 이벤트와 `/api/v1` 오류·상태 응답을 구현 계약대로 확정했습니다.
 - deprecated 상세 플래그는 한 릴리스 호환이며 `-mode`와 함께 쓰면 오류입니다.
-- API URL은 제출과 실행 직전에 DNS를 확인하고 redirect 옵션을 추가하지 않으며 IP 고정을 주장하지 않습니다.
+- API 수집은 최초·매 요청 직전 DNS 주소 클래스를 확인하고 검증된 IP로 연결합니다. 외부 nuclei는
+  실행 직전에 URL/DNS를 재검증하지만 nuclei 자체의 DNS 고정은 주장하지 않습니다.
 - active 도구가 하나라도 빠지면 전체 실행을 거부합니다.
 - TTL 24시간, 32자리 hex ID, 목록 최대 100, 이벤트 ring 256으로 확정했습니다.
 - 프로세스별 CSRF 토큰과 loopback Host/Origin만 허용합니다.
@@ -408,13 +449,14 @@ REVERT   : `cmd/recon-web`, web handler/assets와 job/event 모듈을 제거한�
 ### P4 보류 범위
 
 - 영구 저장과 재시작 복구
-- OpenAPI 문서 수집·경로 자동 확장
 - 원격 bind, 인증, TLS와 다중 사용자 운영
 - 별도 SPA와 프런트엔드 빌드 체인
 
 ### 잔여 위험
 
-- 이름 검증 뒤 DNS 결과가 바뀌면 공인/내부 주소 가드를 우회할 수 있어 연결 시점 재검증이 필요합니다.
+- collector는 최초·매 요청 직전 DNS 주소 클래스를 비교하고 검증한 IP로 직접 연결하지만,
+  같은 주소 클래스 안의 DNS 변경은 허용합니다. 외부 nuclei 자체는 DNS-pinned가 아니므로 실행
+  직전 재검증 이후 같은 클래스 안에서 주소가 바뀔 수 있습니다.
 - nuclei, nmap, msfconsole의 자식 프로세스/세션이 context 취소를 완전히 따르는지 도구별 검증이
   필요합니다.
 - 느리거나 끊긴 SSE 구독자의 이벤트 손실은 의도된 bounded 동작이므로 polling 복구가 반드시

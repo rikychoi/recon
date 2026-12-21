@@ -14,9 +14,13 @@ func (netDefaultResolver) LookupHost(ctx context.Context, host string) ([]string
 }
 
 type validatedAPIScanner struct {
-	scanner  *NucleiScanner
+	scanner  apiURLScanner
 	resolver hostResolver
 	request  ScanRequest
+}
+
+type apiURLScanner interface {
+	ScanURLs(context.Context, []string) ([]model.Vulnerability, error)
 }
 
 func (s *validatedAPIScanner) ScanURLs(ctx context.Context, urls []string) ([]model.Vulnerability, error) {

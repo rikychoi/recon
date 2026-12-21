@@ -81,6 +81,23 @@ func (TextFormatter) Format(w io.Writer, r ScanResult) error {
 	}
 	fmt.Fprintln(w)
 
+	// API 인벤토리
+	fmt.Fprintf(w, "[API 인벤토리] (수행: %t, 엔드포인트 %d개, 문서 %d개)\n", r.API.Performed, len(r.API.Endpoints), len(r.API.Documents))
+	for _, d := range r.API.Documents {
+		fmt.Fprintf(w, "  - [문서 %s/%s] %s (%s, HTTP %d %s, source=%s)\n", d.Format, d.ParseStatus, d.URL, d.Version, d.StatusCode, d.ContentType, d.Source)
+	}
+	for _, e := range r.API.Endpoints {
+		fmt.Fprintf(w, "  - [%s %s/%s] %s (source=%s)", e.Method, e.Verification, e.Confidence, e.URL, strings.Join(e.Sources, ","))
+		if e.Verified {
+			fmt.Fprintf(w, " (HTTP %d %s)", e.StatusCode, e.ContentType)
+		}
+		fmt.Fprintln(w)
+		for _, evidence := range e.Evidence {
+			fmt.Fprintf(w, "      evidence %s @ %s [%s] = %s\n", evidence.Kind, evidence.DocumentURL, evidence.Locator, evidence.ObservedValue)
+		}
+	}
+	fmt.Fprintln(w)
+
 	// 취약점 (위험 우선순위 정렬: 실제 악용(KEV) → CVSS → 악용 확률(EPSS))
 	vulns := append([]Vulnerability(nil), r.Vulnerabilities...)
 	sort.Slice(vulns, func(i, j int) bool {

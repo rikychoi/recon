@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
@@ -108,6 +109,50 @@ func (failingAPIScanner) ScanURLs(context.Context, []string) ([]model.Vulnerabil
 	return nil, errors.New("api failure")
 }
 
+type orderedVulnerabilityScanner struct{ order *[]string }
+
+func (s orderedVulnerabilityScanner) Scan(context.Context, []model.Port) ([]model.Vulnerability, error) {
+	*s.order = append(*s.order, "host-wide")
+	return nil, nil
+}
+
+type orderedAPIDiscoverer struct{ order *[]string }
+
+func (d orderedAPIDiscoverer) Discover(context.Context, ScanRequest, model.Asset, []string) (model.APIInventory, []ScanWarning) {
+	*d.order = append(*d.order, "discovery")
+	return model.APIInventory{Performed: true, Endpoints: []model.APIEndpoint{{URL: "http://127.0.0.1/v1", Method: http.MethodGet, Verified: true, Verification: "observed"}}}, nil
+}
+
+type orderedAPIScanner struct{ order *[]string }
+
+func (s orderedAPIScanner) ScanURLs(context.Context, []string) ([]model.Vulnerability, error) {
+	*s.order = append(*s.order, "endpoint-nuclei")
+	return nil, nil
+}
+
+type orderedPlanBuilder struct{ order *[]string }
+
+func (b orderedPlanBuilder) Build(context.Context, ScanRequest, io.Writer) (*ScanPlan, error) {
+	orch := NewOrchestrator(nil, nil, orderedVulnerabilityScanner{order: b.order})
+	return &ScanPlan{Orchestrator: orch, Discovery: orderedAPIDiscoverer{order: b.order}, API: orderedAPIScanner{order: b.order}}, nil
+}
+
+func TestScanRunnerBuildsInventoryBeforeEndpointNuclei(t *testing.T) {
+	var order []string
+	runner := NewScanRunner(orderedPlanBuilder{order: &order})
+	outcome, err := runner.Run(context.Background(), ScanRequest{Target: "127.0.0.1", Mode: ScanModeActive, Timeout: time.Second}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"host-wide", "discovery", "endpoint-nuclei"}
+	if !reflect.DeepEqual(order, want) {
+		t.Fatalf("execution order = %#v, want %#v", order, want)
+	}
+	if !outcome.Result.API.Performed || !outcome.Result.API.Endpoints[0].Verified {
+		t.Fatalf("API inventory = %#v", outcome.Result.API)
+	}
+}
+
 func TestScanRunnerClosesPlanOnce(t *testing.T) {
 	closed := 0
 	runner := NewScanRunner(fakePlanBuilder{closeCount: &closed})
@@ -117,6 +162,9 @@ func TestScanRunnerClosesPlanOnce(t *testing.T) {
 	}
 	if outcome.Result.Target != "127.0.0.1" {
 		t.Fatalf("target = %q", outcome.Result.Target)
+	}
+	if outcome.Result.API.Performed {
+		t.Fatal("passive 실행이 API 탐색을 수행한 것으로 표시되었다")
 	}
 	if closed != 1 {
 		t.Fatalf("Close 호출 = %d, want 1", closed)
@@ -153,7 +201,7 @@ func TestScanPlanModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if passive.Orchestrator.port != nil || passive.Orchestrator.vuln != nil || passive.API != nil || passive.Enricher != nil {
+	if passive.Orchestrator.port != nil || passive.Orchestrator.vuln != nil || passive.API != nil || passive.Discovery != nil || passive.Enricher != nil {
 		t.Fatal("passive 계획에 능동 단계가 포함되었다")
 	}
 	if passive.Orchestrator.takeover == nil {
@@ -177,8 +225,8 @@ func TestScanPlanModes(t *testing.T) {
 	if _, ok := multi.scanners[1].(*MSFSearchScanner); !ok {
 		t.Fatalf("scanner[1] = %T", multi.scanners[1])
 	}
-	if active.API == nil || active.Enricher == nil {
-		t.Fatal("active API/enricher가 누락되었다")
+	if active.API == nil || active.Discovery == nil || active.Enricher == nil {
+		t.Fatal("active API discovery/enricher가 누락되었다")
 	}
 	active.Close()
 	active.Close()
