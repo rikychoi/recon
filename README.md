@@ -1,62 +1,112 @@
 # recon
 
-`recon`은 DNS·서브도메인 자산 탐색과 승인된 능동 취약점 점검을 하나의 보고서로 취합하는
-Go 도구입니다. CLI와 loopback 웹 콘솔은 같은 검증·실행 계획을 사용합니다.
+`recon`은 도메인 또는 IP 하나를 입력받아 관련 DNS 레코드, 메일 서버, 서브도메인, TLS SAN, dangling CNAME을 찾는 Go 도구입니다.
 
-## 스캔 모드
+active 모드에서는 `nmap -sV`로 열린 포트와 서비스 버전을 식별하고, 노출된 HTML·정적 JavaScript·Swagger 2·OpenAPI 3 JSON에서 API 엔드포인트를 수집합니다. 이어 nuclei와 Metasploit `search`·`check`로 취약점을 확인하고 EPSS·CISA KEV 정보를 더합니다.
 
-- `passive`(기본): DNS, 메일 서버, 서브도메인, TLS SAN, dangling CNAME을 확인합니다.
-  포트 스캔, nuclei, Metasploit, 명시적 API URL 요청은 수행하지 않습니다.
-- `active`: passive 범위에 `nmap -sV`, nuclei, Metasploit `search` + `check`, EPSS/KEV
-  보강과 노출된 HTML/JavaScript/OpenAPI JSON 기반 API 탐색을 추가합니다. 실제 exploit 실행
-  경로와 NVD 보강은 제공하지 않습니다.
+수집한 자산과 점검 결과는 하나의 text 또는 JSON 보고서로 합쳐 CLI나 로컬 웹 콘솔에서 확인할 수 있습니다.
 
-반드시 소유하거나 명시적으로 점검 권한을 받은 대상에서만 사용하세요. 공인 IP는
-`-allow-public`을 명시해야 합니다.
+소유하거나 명시적으로 점검 권한을 받은 대상에서만 사용하세요.
 
-## CLI
+## 무엇을 수집하나
+
+| 구분 | 보고서 내용 |
+| --- | --- |
+| 자산 | DNS 레코드, 메일 서버, 서브도메인, TLS SAN, dangling CNAME |
+| 포트·서비스 | 열린 포트, 프로토콜, 서비스, 제품과 버전 |
+| API | 발견 근거와 확인 상태가 포함된 API 문서·엔드포인트 |
+| 취약점 | nuclei와 Metasploit `check`로 확인한 항목 |
+| 우선순위·출력 | EPSS·CISA KEV 정보, text·JSON 보고서 |
+
+## 실행 모드
+
+| 모드 | 범위 |
+| --- | --- |
+| `passive` | 자산 탐색 |
+| `active` | 자산 탐색 + 포트·서비스·API·취약점 점검과 우선순위 정보 |
+
+## 처리 흐름
+
+```mermaid
+flowchart LR
+    CLI[CLI] --> V[입력 검증·모드 선택]
+    WEB[웹 콘솔] --> Q[비동기 작업 큐] --> V
+    V --> P[passive 자산 탐색]
+    V --> A[active 자산·취약점·API 점검]
+    P --> R[결과 취합·정렬]
+    A --> R
+    R --> O[text / JSON]
+```
+
+## 구현 포인트
+
+- API 엔드포인트를 `candidate`·`documented`·`observed`로 구분하고, 실제 응답을 확인한 구체적인 GET URL만 nuclei 입력으로 전달합니다.
+- 웹 작업은 크기가 제한된 메모리 큐에서 비동기로 처리하며 취소를 지원합니다.
+- 진행 상황은 SSE로 전송합니다. 서버는 `Last-Event-ID` 기반 재연결 복구를 제공하고, 웹 화면은 연결 오류 시 상태 조회로 전환합니다.
+- `nmap`, nuclei, `msfconsole` 프로세스는 요청 컨텍스트와 제한 시간을 따릅니다.
+- 병렬 수집한 포트는 대상·포트 번호, 취약점은 대상·식별자·탐지 도구 순으로 정렬합니다. text 보고서의 취약점은 KEV, CVSS, EPSS 순으로 표시합니다.
+- 대상과 API URL의 호스트 범위를 검증하고, 공인 IP는 `-allow-public`을 명시한 경우에만 점검합니다.
+
+## 기술 구성
+
+| 영역 | 사용 기술 |
+| --- | --- |
+| 언어 | Go 1.25 |
+| 웹 콘솔 | `net/http`, `html/template`, `embed` |
+| 진행 이벤트 | Server-Sent Events (SSE) |
+| DNS | `github.com/miekg/dns` |
+| HTML 분석 | `golang.org/x/net/html` |
+| 외부 도구 연동 | nmap, nuclei, Metasploit Framework |
+
+## 요구 사항
+
+- Go 1.25 이상
+- active 모드: `nmap`, `nuclei`, `msfconsole`
+
+passive 모드는 위 외부 도구 없이 실행할 수 있습니다.
+
+## 빠른 실행
+
+저장소 루트에서 실행합니다.
 
 ```bash
 cd backend
 
-# 저영향 자산 탐색 (기본 timeout 5분)
-go run ./cmd/recon -domain example.com -mode passive
+# passive
+go run ./cmd/recon -domain 127.0.0.1
 
-# 능동 점검 (기본 timeout 15분, nmap/nuclei/msfconsole 필요)
+# 공인 대상 active
 go run ./cmd/recon -domain example.com -mode active -allow-public
 
-# 선택적 API 시드도 함께 탐색
-go run ./cmd/recon -domain example.com -mode active -allow-public \
-  -api-url https://api.example.com/v1/health \
-  -api-url https://api.example.com/v1/status \
-  -format json -output report.json
+# JSON 파일 출력
+go run ./cmd/recon -domain 127.0.0.1 -format json -output report.json
 ```
 
-`-api-url`은 active에서만 사용할 수 있으며 최대 50회 반복할 수 있습니다. URL은 target과
-같거나 그 서브도메인이어야 합니다. active는 노출된 웹 근거에서 API 후보와 문서를 자동으로
-수집하며, 구체적인 GET 요청으로 관찰된 URL만 nuclei에 전달합니다. 외부 nuclei는 실행 시 DNS를 다시 해석할 수 있고 템플릿이
-추가 요청을 만들 수 있으므로, 이 검증을 IP 고정으로 해석하면 안 됩니다.
-
-기존 `-nmap`, `-portscan`, `-nuclei`, `-msf-search`, `-full`, `-enrich`, `-nvd`,
-`-takeover`, `-include-info`는 한 릴리스 동안 deprecated 입력으로만 해석됩니다. 새 명령은
-`-mode`를 사용하세요. `-msf`는 값과 관계없이 오류이며 exploit 대체 옵션은 없습니다.
-
-## 로컬 웹 콘솔
+웹 콘솔도 저장소 루트에서 시작합니다.
 
 ```bash
 cd backend
 go run ./cmd/recon-web
 ```
 
-브라우저에서 `http://127.0.0.1:8080`을 여세요. 서버는 IPv4 loopback에만 바인딩하며 listen
-옵션이 없습니다. 작업은 메모리에만 저장되므로 프로세스를 재시작하면 이력과 결과가 사라집니다.
-웹은 도구 설치나 `sudo`를 시도하지 않으며 active 도구가 빠졌으면 작업 생성을 거부합니다.
-이때 응답은 누락된 각 도구의 수동 설치 안내를 함께 제공합니다.
+브라우저에서 `http://127.0.0.1:8080`을 엽니다.
 
-웹 API는 `/api/v1/jobs` 아래에서 비동기 생성·목록·상태·SSE·취소·보고서 다운로드를 제공합니다.
-상태 변경 요청은 세션의 CSRF 토큰과 JSON 본문이 필요합니다. 스캔 제한 시간은 웹 폼 또는
-`timeout_seconds` 정수(1~3600초)로 지정할 수 있고, 생략하면 passive 300초, active 900초입니다.
-완료 보고서는 JSON과 text 형식을 모두 제공합니다.
+## 제약 사항
 
-자세한 옵션과 운영 제약은 [backend/README.md](backend/README.md), 설계·기능 변경 기록은
-[웹 콘솔 및 스캔 모드 계획](backend/docs/WEB_CONSOLE_AND_SCAN_MODES_PLAN.md)을 참고하세요.
+- JavaScript는 정적 문자열만 분석하며 실행하지 않습니다.
+- OpenAPI YAML은 결과에 기록하지만 파싱하지 않습니다.
+- `-api-url`은 대상 또는 그 서브도메인의 절대 HTTP(S) URL만 허용합니다.
+- 웹 콘솔은 `127.0.0.1:8080`에서만 실행되며 작업 이력과 결과는 메모리에만 보관합니다.
+- active는 Metasploit `check`까지만 사용하며 exploit을 실행하지 않습니다.
+
+## 검증
+
+```bash
+cd backend
+go build ./...
+go vet ./...
+go test ./... -count=1
+go test ./... -race -count=1
+```
+
+전체 CLI 옵션과 웹 API는 [backend/README.md](backend/README.md)를 참고하세요.
