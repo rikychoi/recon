@@ -4,6 +4,7 @@ package handler
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -67,7 +68,7 @@ func runCLI(args []string, in io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&opts.Domain, "domain", "", "점검 대상 호스트명 또는 IP (필수)")
 	fs.StringVar(&mode, "mode", string(service.ScanModePassive), "스캔 모드 (passive|active)")
 	fs.Var(&apiURLs, "api-url", "active 모드에서 점검할 명시적 HTTP(S) URL (반복 가능)")
-	fs.StringVar(&opts.Format, "format", "text", "출력 형식 (text|json)")
+	fs.StringVar(&opts.Format, "format", "text", "출력 형식 (text|json|json-v2)")
 	fs.DurationVar(&opts.Timeout, "timeout", 0, "전체 점검 제한 시간 (기본 passive=5m, active=15m)")
 	fs.BoolVar(&opts.AllowPublic, "allow-public", false, "공인 IP 대상 점검 허용")
 	fs.StringVar(&opts.Output, "output", "", "결과 파일 경로 (비면 stdout)")
@@ -139,10 +140,15 @@ func runCLI(args []string, in io.Reader, stdout, stderr io.Writer) int {
 		}
 	}
 
-	formatter, err := model.NewFormatter(opts.Format)
-	if err != nil {
-		fmt.Fprintln(stderr, "오류:", err)
-		return 2
+	var formatter model.Formatter
+	var err error
+	opts.Format = strings.ToLower(strings.TrimSpace(opts.Format))
+	if opts.Format != "json-v2" {
+		formatter, err = model.NewFormatter(opts.Format)
+		if err != nil {
+			fmt.Fprintln(stderr, "오류:", err)
+			return 2
+		}
 	}
 	req := service.ScanRequest{Target: opts.Domain, Mode: opts.Mode, APIURLs: opts.APIURLs, AllowPublic: opts.AllowPublic, Timeout: opts.Timeout}
 	runner := service.NewScanRunner(nil)
@@ -177,7 +183,18 @@ func runCLI(args []string, in io.Reader, stdout, stderr io.Writer) int {
 		defer file.Close()
 		out = file
 	}
-	if err := formatter.Format(out, outcome.Result); err != nil {
+	if opts.Format == "json-v2" {
+		if outcome.Record == nil {
+			fmt.Fprintln(stderr, "출력 실패: v2 실행 기록이 없습니다")
+			return 1
+		}
+		encoder := json.NewEncoder(out)
+		encoder.SetIndent("", "  ")
+		err = encoder.Encode(outcome.Record)
+	} else {
+		err = formatter.Format(out, outcome.Result)
+	}
+	if err != nil {
 		fmt.Fprintln(stderr, "출력 실패:", err)
 		return 1
 	}

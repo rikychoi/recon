@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -30,6 +31,55 @@ type recordingURLScanner struct {
 }
 
 type blockingAPIResolver struct{}
+
+type recordingAPIDialer struct {
+	mu           sync.Mutex
+	paths        []string
+	responses    map[string]string
+	contentTypes map[string]string
+}
+
+func (d *recordingAPIDialer) DialContext(context.Context, string, string) (net.Conn, error) {
+	client, server := net.Pipe()
+	go func() {
+		defer server.Close()
+		request, err := http.ReadRequest(bufio.NewReader(server))
+		if err != nil {
+			return
+		}
+		d.mu.Lock()
+		d.paths = append(d.paths, request.URL.Path)
+		d.mu.Unlock()
+		body, contentType, status := "missing", "text/plain", http.StatusNotFound
+		if d.responses != nil {
+			if configured, ok := d.responses[request.URL.Path]; ok {
+				body, contentType, status = configured, d.contentTypes[request.URL.Path], http.StatusOK
+			}
+		} else {
+			switch request.URL.Path {
+			case "/":
+				body, contentType, status = `<a href="/v1/users">users</a><link href="/openapi.json"><script src="/app.js"></script>`, "text/html", http.StatusOK
+			case "/app.js":
+				body, contentType, status = `fetch('/v1/users'); axios.post('/v1/change')`, "application/javascript", http.StatusOK
+			case "/openapi.json":
+				body, contentType, status = `{"openapi":"3.0.0","paths":{"/v1/users":{"get":{}},"/v1/change":{"post":{}}}}`, "application/json", http.StatusOK
+			}
+		}
+		fmt.Fprintf(server, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", status, http.StatusText(status), contentType, len(body), body)
+	}()
+	return client, nil
+}
+
+func (d *recordingAPIDialer) requested(path string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, candidate := range d.paths {
+		if candidate == path {
+			return true
+		}
+	}
+	return false
+}
 
 func (blockingAPIResolver) LookupHost(ctx context.Context, _ string) ([]string, error) {
 	<-ctx.Done()
@@ -80,7 +130,7 @@ func TestParseHTMLAPIMalformedAndCrossOriginExcluded(t *testing.T) {
 
 func TestExtractJSMethodsDynamicExclusionAndRedaction(t *testing.T) {
 	state := &apiCollectState{allowed: map[string]bool{"https://example.com:443": true}}
-	state.extractJS("https://example.com/app/app.js", "fetch('/v1?q=secret'); axios.post('/v2'); xhr.open('GET','/v3'); fetch('/v4',{method:'POST'}); fetch('/v5',{method: verb}); fetch(`${dynamic}`); const x='/low'; const escaped='\\/escaped'; const a='./relative'; const b='../parent'; const c='api/v6'; const prose='hello'; const dynamic='/v7/{id}';", "javascript")
+	state.extractJS("https://example.com/app/app.js", "fetch('/v1?q=secret'); axios.post('/v2'); axios({url:'/v8',method:'PATCH'}); axios.request({url:'/v9',method:'DELETE'}); xhr.open('GET','/v3'); fetch('/v4',{method:'POST'}); fetch('/v5',{method: verb}); fetch(`/secret?q=${token}`,{method:'DELETE'}); const x='/low'; const escaped='\\/escaped'; const a='./relative'; const b='../parent'; const c='api/v6'; const prose='hello'; const dynamic='/v7/{id}';", "javascript")
 	methods := make(map[string]map[string]bool)
 	for _, candidate := range state.candidates {
 		canonical, _ := canonicalAPIURL(candidate.url)
@@ -101,6 +151,9 @@ func TestExtractJSMethodsDynamicExclusionAndRedaction(t *testing.T) {
 	if !methods["https://example.com/v4"][http.MethodPost] || !methods["https://example.com/v5"]["UNKNOWN"] {
 		t.Fatalf("fetch method가 보존되지 않음: %#v", methods)
 	}
+	if !methods["https://example.com/v8"][http.MethodPatch] || !methods["https://example.com/v9"][http.MethodDelete] {
+		t.Fatalf("axios config method가 보존되지 않음: %#v", methods)
+	}
 	for _, raw := range []string{"https://example.com/app/relative", "https://example.com/parent", "https://example.com/app/api/v6"} {
 		if !methods[raw]["UNKNOWN"] {
 			t.Fatalf("상대 URL %q가 누락됨: %#v", raw, methods)
@@ -112,6 +165,65 @@ func TestExtractJSMethodsDynamicExclusionAndRedaction(t *testing.T) {
 	for raw := range methods {
 		if strings.Contains(raw, "dynamic") {
 			t.Fatal("동적 template URL이 후보에 포함되었다")
+		}
+	}
+	foundUnresolved := false
+	for _, item := range state.unresolved {
+		if item.Locator == "fetch" && item.Method == http.MethodDelete {
+			foundUnresolved = item.Resolution == "templated" && !strings.Contains(item.Expression, "token")
+		}
+	}
+	if !foundUnresolved {
+		t.Fatalf("bounded/redacted unresolved evidence = %#v", state.unresolved)
+	}
+}
+
+func TestStaticMethodMatricesAndUnresolvedBounds(t *testing.T) {
+	state := &apiCollectState{allowed: map[string]bool{"https://example.test:443": true}}
+	state.extractJS("https://example.test/app.js", `fetch('/fetch',{method:'PUT'}); axios.get('/get'); axios.post('/post'); axios.put('/put'); axios.patch('/patch'); axios.delete('/delete'); axios.head('/head'); axios.options('/options'); axios({url:'/config',method:'POST'}); xhr.open('DELETE','/xhr'); fetch(dynamicURL,{method:'PATCH'});`, "javascript")
+	want := map[string]string{"/fetch": "PUT", "/get": "GET", "/post": "POST", "/put": "PUT", "/patch": "PATCH", "/delete": "DELETE", "/head": "HEAD", "/options": "OPTIONS", "/config": "POST", "/xhr": "DELETE"}
+	for _, candidate := range state.candidates {
+		u, _ := url.Parse(candidate.url)
+		if method, ok := want[u.Path]; ok && candidate.method == method {
+			delete(want, u.Path)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing JS methods = %#v; candidates=%#v", want, state.candidates)
+	}
+	foundDynamic := false
+	for _, unresolved := range state.unresolved {
+		if unresolved.Expression == "dynamicURL" && unresolved.Method == "PATCH" {
+			foundDynamic = true
+		}
+	}
+	if !foundDynamic {
+		t.Fatalf("dynamic method evidence = %#v", state.unresolved)
+	}
+	for i := 0; i < maxAPIEndpoints+100; i++ {
+		state.addUnresolved(fmt.Sprintf("%03d", i)+strings.Repeat("x", maxAPIEvidenceText+20), "UNKNOWN", "https://example.test/app.js?token=secret", "fetch")
+	}
+	if len(state.unresolved) != maxAPIEndpoints {
+		t.Fatalf("unresolved count = %d", len(state.unresolved))
+	}
+	for _, unresolved := range state.unresolved {
+		if len(unresolved.Expression) > maxAPIEvidenceText || strings.Contains(unresolved.DocumentURL, "secret") {
+			t.Fatalf("unbounded/unredacted unresolved = %#v", unresolved)
+		}
+	}
+
+	body := []byte(`{"openapi":"3.0.0","paths":{"/all":{"get":{},"post":{},"put":{},"patch":{},"delete":{},"head":{},"options":{},"trace":{}}}}`)
+	_, candidates, err := parseOpenAPI(body, "https://example.test/openapi.json", map[string]bool{"https://example.test:443": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	methods := make(map[string]bool)
+	for _, candidate := range candidates {
+		methods[candidate.method] = true
+	}
+	for _, method := range []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE"} {
+		if !methods[method] {
+			t.Fatalf("OpenAPI method %s missing from %#v", method, methods)
 		}
 	}
 }
@@ -178,12 +290,12 @@ func TestParseOpenAPISwaggerDefaultServerAndScope(t *testing.T) {
 	}
 }
 
-func TestAPICollectorDiscoversAndVerifiesObservedGETOnly(t *testing.T) {
-	var postHits int
+func TestAPICollectorInventoriesWithoutEndpointRequests(t *testing.T) {
+	var endpointHits int
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		fmt.Fprint(w, `<link href="/openapi.json"><script src="/app.js"></script>`)
+		fmt.Fprint(w, `<link href="/openapi.json"><a href="/v1/users">users</a><script src="/app.js"></script>`)
 	})
 	mux.HandleFunc("/app.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript")
@@ -193,8 +305,8 @@ func TestAPICollectorDiscoversAndVerifiesObservedGETOnly(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"openapi":"3.0.0","paths":{"/v1/users":{"get":{}},"/v1/change":{"post":{}}}}`)
 	})
-	mux.HandleFunc("/v1/users", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusUnauthorized) })
-	mux.HandleFunc("/v1/change", func(w http.ResponseWriter, r *http.Request) { postHits++; w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("/v1/users", func(w http.ResponseWriter, r *http.Request) { endpointHits++; w.WriteHeader(http.StatusUnauthorized) })
+	mux.HandleFunc("/v1/change", func(w http.ResponseWriter, r *http.Request) { endpointHits++; w.WriteHeader(http.StatusOK) })
 	server := httptest.NewServer(mux)
 	defer server.Close()
 	u, _ := url.Parse(server.URL)
@@ -215,11 +327,76 @@ func TestAPICollectorDiscoversAndVerifiesObservedGETOnly(t *testing.T) {
 			change = endpoint
 		}
 	}
-	if users == nil || !users.Verified || users.StatusCode != http.StatusUnauthorized {
+	if users == nil || users.Verified || users.StatusCode != 0 || users.Verification != "documented" {
 		t.Fatalf("users = %#v", users)
 	}
-	if change == nil || change.Verified || postHits != 0 {
-		t.Fatalf("change = %#v, postHits = %d", change, postHits)
+	if change == nil || change.Verified || endpointHits != 0 {
+		t.Fatalf("change = %#v, endpointHits = %d", change, endpointHits)
+	}
+}
+
+func TestInterfaceDiscoveryRecorderNeverRequestsInventoriedEndpointPaths(t *testing.T) {
+	dialer := &recordingAPIDialer{}
+	collector := NewAPICollector()
+	collector.resolver = staticHostResolver{"example.test": {"127.0.0.1"}}
+	collector.dialer = dialer
+	serviceArtifact := model.ServiceArtifact{Meta: completedMeta(model.CapabilityServices, "service_artifact", "s"), Targets: model.TargetSet{{Canonical: "127.0.0.1"}}, Inventory: []model.Port{{Target: "example.test", Number: 80, Protocol: "tcp", Service: "http"}}}
+	artifact, err := collector.DiscoverInterface(context.Background(), InterfaceDiscoveryInput{Source: &serviceArtifact, Origins: model.WebOriginSet{{URL: "http://example.test/", Source: "service"}}, Scope: ScopeDecision{Root: "example.test"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dialer.requested("/v1/users") || dialer.requested("/v1/change") {
+		t.Fatalf("endpoint request paths = %#v", dialer.paths)
+	}
+	for _, required := range []string{"/", "/app.js", "/openapi.json"} {
+		if !dialer.requested(required) {
+			t.Fatalf("document path %q missing from %#v", required, dialer.paths)
+		}
+	}
+	if len(artifact.Endpoints) != 2 {
+		t.Fatalf("endpoints = %#v", artifact.Endpoints)
+	}
+	for _, endpoint := range artifact.Endpoints {
+		if endpoint.Verified || endpoint.StatusCode != 0 || endpoint.ContentType != "" {
+			t.Fatalf("endpoint was probed: %#v", endpoint)
+		}
+	}
+}
+
+func TestInterfaceDiscoveryAdversarialAnchorOrderingNeverRequestsEndpoint(t *testing.T) {
+	tests := []struct {
+		name, root       string
+		responses, types map[string]string
+		endpoint         string
+	}{
+		{name: "anchor before inline fetch", root: `<a href="/api/inline">api</a><script>fetch('/api/inline')</script>`, endpoint: "/api/inline"},
+		{name: "anchor before external script evidence", root: `<a href="/api/external">api</a><script src="/late.js"></script>`, responses: map[string]string{"/late.js": `axios.get('/api/external')`}, types: map[string]string{"/late.js": "application/javascript"}, endpoint: "/api/external"},
+		{name: "anchor before OpenAPI evidence", root: `<a href="/api/spec">api</a><link href="/openapi.json">`, responses: map[string]string{"/openapi.json": `{"openapi":"3.0.0","paths":{"/api/spec":{"get":{}}}}`}, types: map[string]string{"/openapi.json": "application/json"}, endpoint: "/api/spec"},
+		{name: "formerly queued anchor becomes endpoint", root: `<a href="/queued">queued</a><script src="/late.js"></script>`, responses: map[string]string{"/late.js": `fetch('/queued')`}, types: map[string]string{"/late.js": "application/javascript"}, endpoint: "/queued"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			responses := map[string]string{"/": tt.root}
+			types := map[string]string{"/": "text/html"}
+			for path, body := range tt.responses {
+				responses[path] = body
+			}
+			for path, contentType := range tt.types {
+				types[path] = contentType
+			}
+			dialer := &recordingAPIDialer{responses: responses, contentTypes: types}
+			collector := NewAPICollector()
+			collector.resolver = staticHostResolver{"example.test": {"127.0.0.1"}}
+			collector.dialer = dialer
+			serviceArtifact := model.ServiceArtifact{Meta: completedMeta(model.CapabilityServices, "service_artifact", "s"), Targets: model.TargetSet{{Canonical: "127.0.0.1"}}, Inventory: []model.Port{{Target: "example.test", Number: 80, Protocol: "tcp", Service: "http"}}}
+			_, err := collector.DiscoverInterface(context.Background(), InterfaceDiscoveryInput{Source: &serviceArtifact, Origins: model.WebOriginSet{{URL: "http://example.test/", Source: "service"}}, Scope: ScopeDecision{Root: "example.test"}}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dialer.requested(tt.endpoint) {
+				t.Fatalf("endpoint %q was requested; paths=%#v", tt.endpoint, dialer.paths)
+			}
+		})
 	}
 }
 
@@ -329,46 +506,15 @@ func TestBuildAPIOriginsIPv6DefaultPort(t *testing.T) {
 	}
 }
 
-func TestMergeAPIEndpointsDeterministicAndNucleiPriority(t *testing.T) {
+func TestMergeAPIEndpointsDeterministic(t *testing.T) {
 	candidates := []apiCandidate{
 		{url: "HTTP://Example.COM:80/v1?q=secret", method: "GET", source: "javascript", verification: "candidate", confidence: "medium", evidence: newAPIEvidence("js", "http://example.com/app.js", "fetch", "/v1?q=secret")},
-		{url: "http://example.com/v1", method: "GET", source: "openapi:observed:200:application/json", verification: "observed", confidence: "high", evidence: newAPIEvidence("http_response", "http://example.com/v1", "status", "200")},
+		{url: "http://example.com/v1", method: "GET", source: "openapi", verification: "documented", confidence: "high", evidence: newAPIEvidence("openapi_path", "http://example.com/openapi.json", "paths./v1.get", "/v1")},
 		{url: "http://example.com/v1", method: "UNKNOWN", source: "javascript", verification: "candidate", confidence: "low"},
 	}
 	endpoints := mergeAPIEndpoints(candidates)
-	if len(endpoints) != 2 || endpoints[0].Method != "GET" || !endpoints[0].Verified || endpoints[1].Method != "UNKNOWN" {
+	if len(endpoints) != 2 || endpoints[0].Method != "GET" || endpoints[0].Verified || endpoints[0].Verification != "documented" || endpoints[1].Method != "UNKNOWN" {
 		t.Fatalf("endpoints = %#v", endpoints)
-	}
-	urls := nucleiAPIURLs([]string{"http://example.com/v1?seed=1"}, endpoints)
-	if !reflect.DeepEqual(urls, []string{"http://example.com/v1"}) {
-		t.Fatalf("nuclei URLs = %#v", urls)
-	}
-}
-
-func TestNucleiAPIURLsExplicitPriorityAndMaximum(t *testing.T) {
-	var endpoints []model.APIEndpoint
-	var explicit []string
-	for i := 0; i < 60; i++ {
-		raw := fmt.Sprintf("http://example.com/v%d", i)
-		endpoints = append(endpoints, model.APIEndpoint{URL: raw, Verified: true})
-		if i >= 55 {
-			explicit = append(explicit, raw)
-		}
-	}
-	urls := nucleiAPIURLs(explicit, endpoints)
-	if len(urls) != 50 || urls[0] != "http://example.com/v55" || urls[4] != "http://example.com/v59" {
-		t.Fatalf("nuclei priority/max = %d %#v", len(urls), urls[:min(len(urls), 6)])
-	}
-}
-
-func TestNucleiAPIURLsRejectsUnverifiedAndTemplates(t *testing.T) {
-	endpoints := []model.APIEndpoint{
-		{URL: "http://example.test/unverified", Verified: false},
-		{URL: "http://example.test/users/{id}", Verified: true},
-		{URL: "http://example.test/observed", Verified: true},
-	}
-	if got := nucleiAPIURLs(nil, endpoints); !reflect.DeepEqual(got, []string{"http://example.test/observed"}) {
-		t.Fatalf("eligible nuclei URLs = %#v", got)
 	}
 }
 
@@ -434,18 +580,10 @@ func TestAPIDiscoveryRequestBodyAggregateAndVerificationBounds(t *testing.T) {
 	if state.bytes != maxAPIAggregate {
 		t.Fatalf("aggregate bytes = %d, want %d", state.bytes, maxAPIAggregate)
 	}
-
-	state = newAPIStateForURL(server.URL)
-	state.verified = maxAPIVerifications
-	state.candidates = []apiCandidate{{url: server.URL + "/candidate", method: http.MethodGet, source: "test", verification: "candidate", confidence: "low"}}
-	state.verifyCandidates(context.Background())
-	if state.requests != 0 || state.warnings["api_verification_cap"].Code == "" {
-		t.Fatalf("verification cap requests=%d warnings=%#v", state.requests, state.warnings)
-	}
 }
 
 func TestAPIDiscoveryApprovedBounds(t *testing.T) {
-	if maxAPIOrigins != 64 || maxAPIRequests != 256 || maxAPIHTMLPages != 64 || maxAPIScripts != 64 || maxAPIDocuments != 16 || maxAPIVerifications != 64 {
+	if maxAPIOrigins != 64 || maxAPIRequests != 256 || maxAPIHTMLPages != 64 || maxAPIScripts != 64 || maxAPIDocuments != 16 {
 		t.Fatal("request/object bounds changed")
 	}
 	if maxAPIEndpoints != 500 || maxAPIRawURLs != 1024 || maxAPIURLLength != 2048 || maxAPIAggregate != 32<<20 || maxAPIEvidence != 8 || maxAPIEvidenceText != 256 {
@@ -524,24 +662,22 @@ func TestAPICollectorEnforcesHTMLJSAndOpenAPIBodyCaps(t *testing.T) {
 func TestFailedAndOversizedResponsesConsumeAttemptAndAggregateBudgets(t *testing.T) {
 	t.Run("failed HTML", func(t *testing.T) {
 		var hits atomic.Int32
+		body := strings.Repeat(`<a href="/failure">p</a>`, maxAPIHTMLPages+20)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
 			w.Header().Set("Content-Type", "text/html")
-			if r.URL.Path == "/" {
-				for i := 0; i < maxAPIHTMLPages+20; i++ {
-					fmt.Fprintf(w, `<a href="/failure/%d">p</a>`, i)
-				}
-				return
-			}
 			w.WriteHeader(http.StatusInternalServerError)
-			fmt.Fprint(w, "failed")
+			fmt.Fprint(w, body)
 		}))
 		defer server.Close()
 		u, _ := url.Parse(server.URL)
 		state := newAPIStateForURL(server.URL)
 		state.crawlOrigin(context.Background(), apiOrigin{url: u, root: true})
-		if state.htmlPages != maxAPIHTMLPages || state.requests != maxAPIHTMLPages || hits.Load() != maxAPIHTMLPages {
+		if state.htmlPages != 1 || state.requests != 1 || hits.Load() != 1 || state.bytes != int64(len(body)) {
 			t.Fatalf("failed HTML attempts/requests/hits = %d/%d/%d", state.htmlPages, state.requests, hits.Load())
+		}
+		if state.rawURLs != 0 || state.warnings["api_html_cap"].Code != "" || state.warnings["api_url_queue_cap"].Code != "" {
+			t.Fatalf("generic anchors expanded crawl: raw=%d warnings=%#v", state.rawURLs, state.warnings)
 		}
 	})
 
@@ -551,23 +687,20 @@ func TestFailedAndOversizedResponsesConsumeAttemptAndAggregateBudgets(t *testing
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
 			w.Header().Set("Content-Type", "text/html")
-			if r.URL.Path == "/" {
-				for i := 0; i < maxAPIHTMLPages+20; i++ {
-					fmt.Fprintf(w, `<a href="/page/%d">p</a>`, i)
-				}
-				return
-			}
 			fmt.Fprint(w, overflow)
 		}))
 		defer server.Close()
 		u, _ := url.Parse(server.URL)
 		state := newAPIStateForURL(server.URL)
 		state.crawlOrigin(context.Background(), apiOrigin{url: u, root: true})
-		if state.htmlPages != maxAPIHTMLPages || state.bytes > maxAPIAggregate || state.requests > maxAPIHTMLPages {
+		if state.htmlPages != 1 || state.bytes != (1<<20)+1 || state.requests != 1 {
 			t.Fatalf("HTML attempts/bytes/requests = %d/%d/%d", state.htmlPages, state.bytes, state.requests)
 		}
-		if hits.Load() >= maxAPIHTMLPages || state.warnings["api_response_bytes_cap"].Code == "" {
+		if hits.Load() != 1 || state.warnings["html_fetch_failed"].Code == "" || state.warnings["api_response_bytes_cap"].Code != "" {
 			t.Fatalf("HTML hits/warnings = %d/%#v", hits.Load(), state.warnings)
+		}
+		if state.rawURLs != 0 || state.warnings["api_html_cap"].Code != "" || state.warnings["api_url_queue_cap"].Code != "" {
+			t.Fatalf("oversized root expanded generic anchors: raw=%d warnings=%#v", state.rawURLs, state.warnings)
 		}
 	})
 
@@ -624,22 +757,6 @@ func TestFailedAndOversizedResponsesConsumeAttemptAndAggregateBudgets(t *testing
 			t.Fatalf("document hits/warnings = %d/%#v", hits.Load(), state.warnings)
 		}
 	})
-
-	t.Run("verification", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusNotFound)
-			fmt.Fprint(w, "missing")
-		}))
-		defer server.Close()
-		state := newAPIStateForURL(server.URL)
-		for i := 0; i < maxAPIVerifications+20; i++ {
-			state.candidates = append(state.candidates, apiCandidate{url: fmt.Sprintf("%s/v/%d", server.URL, i), method: http.MethodGet, source: "test", verification: "candidate", confidence: "low"})
-		}
-		state.verifyCandidates(context.Background())
-		if state.verified != maxAPIVerifications || state.requests != maxAPIVerifications {
-			t.Fatalf("verification attempts/requests = %d/%d", state.verified, state.requests)
-		}
-	})
 }
 
 func TestAPIDiscoveryOriginDocumentAndEndpointBounds(t *testing.T) {
@@ -685,9 +802,11 @@ func TestOpenAPIFallbackIsLimitedToSixRootRequests(t *testing.T) {
 	}
 }
 
-func TestAPIDiscoveryHTMLScriptPageAndQueueBounds(t *testing.T) {
+func TestAPIDiscoveryRootScriptAndAnchorBounds(t *testing.T) {
+	var hits atomic.Int32
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
 		if strings.HasPrefix(r.URL.Path, "/script/") {
 			w.Header().Set("Content-Type", "application/javascript")
 			fmt.Fprint(w, `const value = "safe";`)
@@ -707,10 +826,10 @@ func TestAPIDiscoveryHTMLScriptPageAndQueueBounds(t *testing.T) {
 	u, _ := url.Parse(server.URL)
 	state := newAPIStateForURL(server.URL)
 	state.crawlOrigin(context.Background(), apiOrigin{url: &url.URL{Scheme: "http", Host: u.Host, Path: "/"}, root: true})
-	if state.scripts != maxAPIScripts || state.rawURLs > maxAPIRawURLs || state.htmlPages > maxAPIHTMLPages {
+	if state.scripts != maxAPIScripts || state.rawURLs != 0 || state.htmlPages != 1 || state.requests != maxAPIScripts+1 || hits.Load() != maxAPIScripts+1 {
 		t.Fatalf("bounds scripts=%d raw=%d pages=%d", state.scripts, state.rawURLs, state.htmlPages)
 	}
-	if state.warnings["api_script_cap"].Code == "" || state.warnings["api_html_cap"].Code == "" {
+	if state.warnings["api_script_cap"].Code == "" || state.warnings["api_html_cap"].Code != "" || state.warnings["api_url_queue_cap"].Code != "" {
 		t.Fatalf("bound warnings = %#v", state.warnings)
 	}
 }
@@ -826,19 +945,6 @@ func TestAPICollectorRecordsYAMLAndMIMEIssues(t *testing.T) {
 	}
 	if !codes["openapi_yaml_unsupported"] || !codes["openapi_mime_unsupported"] {
 		t.Fatalf("warning codes = %#v", codes)
-	}
-}
-
-func TestObservedAPIStatusMatrix(t *testing.T) {
-	for _, status := range []int{200, 204, 401, 403, 405, 415, 422, 429, 500, 599} {
-		if !observedAPIStatus(status) {
-			t.Errorf("status %d should be observed", status)
-		}
-	}
-	for _, status := range []int{100, 300, 302, 400, 404, 410, 418} {
-		if observedAPIStatus(status) {
-			t.Errorf("status %d should remain unverified", status)
-		}
 	}
 }
 

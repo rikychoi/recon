@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 )
 
 // ScanPlan은 한 요청에 필요한 실행 구성과 정리 함수를 소유한다.
@@ -13,6 +14,11 @@ type ScanPlan struct {
 	API          APIScanner
 	Discovery    APIDiscoverer
 	Enricher     Enricher
+	Assets       AssetDiscoverer
+	Services     ServiceDiscoverer
+	Interfaces   InterfaceDiscoverer
+	Assessment   VulnerabilityAssessor
+	Enrichment   FindingEnricher
 	Warnings     []ScanWarning
 
 	closeOnce sync.Once
@@ -115,5 +121,12 @@ func (b *DefaultScanPlanBuilder) Build(ctx context.Context, req ScanRequest, pro
 	orch.SetIncludeInfo(false)
 	orch.SetTakeover(takeover)
 	plan.Orchestrator = orch
+	plan.Assets = &assetCapability{dns: orch.dns, subs: orch.subs, now: time.Now}
+	if req.Mode == ScanModeActive {
+		plan.Services = &serviceCapability{port: orch.port, resolver: orch.resolver, allowPublic: req.AllowPublic, now: time.Now}
+		plan.Interfaces = plan.Discovery.(*APICollector)
+		plan.Assessment = &assessmentCapability{vulnerability: orch.vuln, api: plan.API, takeover: takeover, now: time.Now}
+		plan.Enrichment = &enrichmentCapability{enricher: plan.Enricher, now: time.Now}
+	}
 	return plan, nil
 }

@@ -15,6 +15,12 @@ type immediateRunner struct{}
 func (immediateRunner) Validate(context.Context, ScanRequest) error { return nil }
 func (immediateRunner) Run(_ context.Context, req ScanRequest, sink ProgressSink) (ScanOutcome, error) {
 	sink.Publish(ProgressEvent{Phase: "discovery", Message: "ok"})
+	record := model.RunRecord{SchemaVersion: "2.0", ID: "run", Request: model.RunRequestSummary{Target: req.Target, Profile: "active", ApprovedURLSubjects: append([]string(nil), req.APIURLs...)}, Artifacts: model.ArtifactBundle{
+		Assets:     &model.AssetArtifact{Meta: model.ArtifactMeta{ID: "a", Kind: "asset_artifact", SchemaVersion: "2.0", Producer: model.CapabilityAssets, Status: model.ArtifactComplete}, Assets: model.Asset{DNSRecords: []model.DNSRecord{{Type: "A", Name: "a", Value: "127.0.0.1"}}, MailServers: []model.MailServer{{Host: "mail"}}, Subdomains: []model.Subdomain{{Name: "a", IPs: []string{"127.0.0.1"}}}}},
+		Services:   &model.ServiceArtifact{Meta: model.ArtifactMeta{ID: "s", Kind: "service_artifact", SchemaVersion: "2.0", Producer: model.CapabilityServices, Status: model.ArtifactComplete}, Inventory: []model.Port{{Target: "127.0.0.1", Number: 80}}},
+		Interfaces: &model.InterfaceArtifact{Meta: model.ArtifactMeta{ID: "i", Kind: "interface_artifact", SchemaVersion: "2.0", Producer: model.CapabilityInterfaces, Status: model.ArtifactComplete}, Endpoints: []model.APIEndpoint{{URL: "http://127.0.0.1/v1", Sources: []string{"javascript"}, Evidence: []model.APIEvidence{{Kind: "fetch"}}}}, Documents: []model.APIDocument{{URL: "http://127.0.0.1/openapi.json"}}},
+		Enrichment: &model.EnrichmentArtifact{Meta: model.ArtifactMeta{ID: "e", Kind: "enrichment_artifact", SchemaVersion: "2.0", Producer: model.CapabilityEnrichment, Status: model.ArtifactComplete}, Findings: []model.PrioritizedFinding{{Vulnerability: model.Vulnerability{ID: "v", CVEs: []string{"CVE-2026-0001"}}}}},
+	}}
 	return ScanOutcome{
 		Result: model.ScanResult{
 			Target: req.Target,
@@ -27,6 +33,7 @@ func (immediateRunner) Run(_ context.Context, req ScanRequest, sink ProgressSink
 			},
 			Vulnerabilities: []model.Vulnerability{{ID: "v", CVEs: []string{"CVE-2026-0001"}}},
 		},
+		Record:   &record,
 		Warnings: []ScanWarning{{Code: "warning", Message: "경고"}},
 	}, nil
 }
@@ -135,6 +142,8 @@ func TestJobManagerLifecycleAndDeepCopy(t *testing.T) {
 	job.Result.API.Documents[0].URL = "changed"
 	job.Request.APIURLs[0] = "changed-again"
 	job.Warnings[0].Message = "changed"
+	job.Run.Request.ApprovedURLSubjects[0] = "changed"
+	job.Run.Artifacts.Interfaces.Endpoints[0].Sources[0] = "changed"
 	again, _ := m.Get(job.ID)
 	if again.Result.Asset.Subdomains[0].IPs[0] != "127.0.0.1" {
 		t.Fatal("결과 복사본이 외부 변경에 오염되었다")
@@ -144,6 +153,9 @@ func TestJobManagerLifecycleAndDeepCopy(t *testing.T) {
 	}
 	if again.Result.API.Endpoints[0].Sources[0] != "javascript" || again.Result.API.Endpoints[0].Evidence[0].Kind != "fetch" || again.Result.API.Documents[0].URL != "http://127.0.0.1/openapi.json" {
 		t.Fatal("API 인벤토리 복사본이 외부 변경에 오염되었다")
+	}
+	if again.Run.Request.ApprovedURLSubjects[0] != "http://127.0.0.1" || again.Run.Artifacts.Interfaces.Endpoints[0].Sources[0] != "javascript" {
+		t.Fatal("v2 실행 기록 복사본이 외부 변경에 오염되었다")
 	}
 	if _, err := m.Cancel(job.ID); err != ErrJobConflict {
 		t.Fatalf("완료 작업 취소 오류 = %v", err)
@@ -193,7 +205,8 @@ func TestJobManagerCancelQueuedRunningAndTerminalConflict(t *testing.T) {
 
 func TestJobManagerTimeoutMapsToSafeFailure(t *testing.T) {
 	runner := runnerFunc{run: func(context.Context, ScanRequest, ProgressSink) (ScanOutcome, error) {
-		return ScanOutcome{}, context.DeadlineExceeded
+		record := model.RunRecord{SchemaVersion: "2.0", ID: "partial", Artifacts: model.ArtifactBundle{Assets: &model.AssetArtifact{Meta: model.ArtifactMeta{ID: "a", Kind: "asset_artifact", SchemaVersion: "2.0", Producer: model.CapabilityAssets, Status: model.ArtifactCanceled}, Root: "timeout"}}}
+		return ScanOutcome{Record: &record}, context.DeadlineExceeded
 	}}
 	m := NewJobManager(runner, WithJobRetention(time.Hour, time.Hour))
 	defer m.Close()
@@ -204,6 +217,27 @@ func TestJobManagerTimeoutMapsToSafeFailure(t *testing.T) {
 	job = waitForJobState(t, m, job.ID, JobFailed)
 	if job.Error == nil || job.Error.Code != "scan_timeout" || job.Error.Message != "스캔 제한 시간을 초과했습니다" {
 		t.Fatalf("timeout 오류 = %+v", job.Error)
+	}
+	if job.Result != nil || job.Run == nil || job.Run.Artifacts.Assets == nil || job.Run.Artifacts.Assets.Meta.Status != model.ArtifactCanceled {
+		t.Fatalf("partial v2/v1 semantics = %#v / %#v", job.Run, job.Result)
+	}
+}
+
+func TestJobManagerAggregatedFailureRetainsRunRecord(t *testing.T) {
+	runner := runnerFunc{run: func(context.Context, ScanRequest, ProgressSink) (ScanOutcome, error) {
+		record := model.RunRecord{SchemaVersion: "2.0", ID: "aggregated", Artifacts: model.ArtifactBundle{Assets: &model.AssetArtifact{Meta: model.ArtifactMeta{ID: "a", Kind: "asset_artifact", SchemaVersion: "2.0", Producer: model.CapabilityAssets, Status: model.ArtifactComplete}, Root: "127.0.0.1"}, Interfaces: &model.InterfaceArtifact{Meta: model.ArtifactMeta{ID: "i", Kind: "interface_artifact", SchemaVersion: "2.0", Producer: model.CapabilityInterfaces, Status: model.ArtifactFailed}}}}
+		record.Finalize()
+		return ScanOutcome{Record: &record}, errors.Join(errors.New("service failed"), errors.New("interface failed"))
+	}}
+	m := NewJobManager(runner, WithJobRetention(time.Hour, time.Hour))
+	defer m.Close()
+	job, err := m.Submit(ScanRequest{Target: "127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job = waitForJobState(t, m, job.ID, JobFailed)
+	if job.Result != nil || job.Run == nil || job.Run.Artifacts.Assets == nil || job.Run.Artifacts.Interfaces == nil {
+		t.Fatalf("failed job artifacts/result = %#v/%#v", job.Run, job.Result)
 	}
 }
 

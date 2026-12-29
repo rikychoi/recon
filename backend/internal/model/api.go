@@ -14,10 +14,10 @@ type APIEndpoint struct {
 	Method       string        `json:"method"`
 	Sources      []string      `json:"sources"`
 	Evidence     []APIEvidence `json:"evidence"`
-	Verification string        `json:"verification"`
-	Verified     bool          `json:"verified"`
-	StatusCode   int           `json:"status_code,omitempty"`
-	ContentType  string        `json:"content_type,omitempty"`
+	Verification string        `json:"verification"`           // candidate|documented
+	Verified     bool          `json:"verified"`               // v1 호환 필드: 새 discovery는 항상 false
+	StatusCode   int           `json:"status_code,omitempty"`  // v1 호환 필드
+	ContentType  string        `json:"content_type,omitempty"` // v1 호환 필드
 	Confidence   string        `json:"confidence"`
 }
 

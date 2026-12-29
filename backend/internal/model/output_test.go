@@ -41,7 +41,7 @@ func sampleResult() ScanResult {
 			MailServers: []MailServer{{Host: "mx.example.com", Preference: 10}},
 			DNSRecords:  []DNSRecord{{Type: "A", Name: "example.com", Value: "93.184.216.34"}},
 		},
-		API:             APIInventory{Performed: true, Documents: []APIDocument{{URL: "https://example.com/openapi.json", Format: "json", Version: "3.1.0", ParseStatus: "parsed"}}, Endpoints: []APIEndpoint{{URL: "https://example.com/v1", Path: "/v1", Method: "GET", Verification: "observed", Verified: true, StatusCode: 200, ContentType: "application/json", Confidence: "high"}}},
+		API:             APIInventory{Performed: true, Documents: []APIDocument{{URL: "https://example.com/openapi.json", Format: "json", Version: "3.1.0", ParseStatus: "parsed"}}, Endpoints: []APIEndpoint{{URL: "https://example.com/v1", Path: "/v1", Method: "GET", Verification: "documented", Confidence: "high"}}},
 		Vulnerabilities: []Vulnerability{{ID: "cve-test", Name: "테스트 취약점", Target: "example.com", CVSS: 7.5, Severity: "high", Source: "nuclei"}},
 	}
 }
@@ -66,7 +66,7 @@ func TestTextFormatter(t *testing.T) {
 		t.Fatalf("Format 실패: %v", err)
 	}
 	out := buf.String()
-	for _, want := range []string{"서브도메인", "www.example.com", "메일 서버", "mx.example.com", "API 인벤토리", "openapi.json", "GET observed/high", "취약점", "7.5"} {
+	for _, want := range []string{"서브도메인", "www.example.com", "메일 서버", "mx.example.com", "API 인벤토리", "openapi.json", "GET documented/high", "취약점", "7.5"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("텍스트 출력에 %q가 포함되지 않음\n출력:\n%s", want, out)
 		}

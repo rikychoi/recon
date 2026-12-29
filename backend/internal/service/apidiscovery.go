@@ -24,32 +24,36 @@ import (
 )
 
 const (
-	maxAPIOrigins       = 64
-	maxAPIRequests      = 256
-	maxAPIHTMLPages     = 64
-	maxAPIScripts       = 64
-	maxAPIDocuments     = 16
-	maxAPIVerifications = 64
-	maxAPIEndpoints     = 500
-	maxAPIRawURLs       = 1024
-	maxAPIURLLength     = 2048
-	maxAPIAggregate     = 32 << 20
-	maxAPIEvidence      = 8
-	maxAPIEvidenceText  = 256
+	maxAPIOrigins      = 64
+	maxAPIRequests     = 256
+	maxAPIHTMLPages    = 64
+	maxAPIScripts      = 64
+	maxAPIDocuments    = 16
+	maxAPIEndpoints    = 500
+	maxAPIRawURLs      = 1024
+	maxAPIURLLength    = 2048
+	maxAPIAggregate    = 32 << 20
+	maxAPIEvidence     = 8
+	maxAPIEvidenceText = 256
 )
 
 var (
-	jsFetchPattern       = regexp.MustCompile(`(?is)\bfetch\s*\(\s*["']([^"']+)["']\s*(?:,\s*(\{[^)]*\}))?\s*\)`)
-	jsMethodPattern      = regexp.MustCompile(`(?is)\bmethod\s*:\s*["'](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["']`)
-	jsAxiosPattern       = regexp.MustCompile(`(?is)\baxios(?:\.(get|post|put|patch|delete|head|options))?\s*\(\s*["']([^"']+)["']`)
-	jsXHRPattern         = regexp.MustCompile(`(?is)\.open\s*\(\s*["'](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["']\s*,\s*["']([^"']+)["']`)
-	jsURLPattern         = regexp.MustCompile(`(?is)["']((?:https?://|/|\\/|\./|\.\./|[a-z0-9._~-]+/)[^"'\s]+)["']`)
-	specURLPattern       = regexp.MustCompile(`(?is)(?:url|spec-?url|config-?url)\s*[:=]\s*["']([^"']*(?:openapi|swagger|api-docs|\.json|\.ya?ml)[^"']*)["']`)
-	swaggerBlockPattern  = regexp.MustCompile(`(?is)(?:SwaggerUIBundle|SwaggerUI)\s*\(`)
-	swaggerURLPattern    = regexp.MustCompile(`(?is)\b(?:url|spec-?url|config-?url)\s*[:=]\s*["']([^"']+)["']`)
-	redocURLPattern      = regexp.MustCompile(`(?is)\bRedoc\.init\s*\(\s*["']([^"']+)["']`)
-	globalIPv6Prefix     = netip.MustParsePrefix("2000::/3")
-	rejectedIPv4Prefixes = []netip.Prefix{
+	jsFetchPattern        = regexp.MustCompile(`(?is)\bfetch\s*\(\s*["']([^"']+)["']\s*(?:,\s*(\{[^)]*\}))?\s*\)`)
+	jsMethodPattern       = regexp.MustCompile(`(?is)\bmethod\s*:\s*["'](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["']`)
+	jsAxiosPattern        = regexp.MustCompile(`(?is)\baxios(?:\.(get|post|put|patch|delete|head|options))?\s*\(\s*["']([^"']+)["']`)
+	jsAxiosConfigPattern  = regexp.MustCompile(`(?is)\baxios(?:\.request)?\s*\(\s*(\{[^)]{1,1000}\})\s*\)`)
+	jsURLPropertyPattern  = regexp.MustCompile(`(?is)\burl\s*:\s*(?:["']([^"']+)["']|([^,}\s]+))`)
+	jsXHRPattern          = regexp.MustCompile(`(?is)\.open\s*\(\s*["'](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["']\s*,\s*["']([^"']+)["']`)
+	jsCallPattern         = regexp.MustCompile(`(?is)\b(fetch|axios(?:\.(?:get|post|put|patch|delete|head|options|request))?)\s*\(\s*([^,\)\n]{1,256})`)
+	jsDynamicFetchPattern = regexp.MustCompile(`(?is)\bfetch\s*\(\s*([^,"'\)\n][^,\)\n]{0,255})\s*(?:,\s*(\{[^)]{0,1000}\}))?\s*\)`)
+	jsXHRCallPattern      = regexp.MustCompile(`(?is)\.open\s*\(\s*([^,\)\n]{1,64})\s*,\s*([^,\)\n]{1,256})`)
+	jsURLPattern          = regexp.MustCompile(`(?is)["']((?:https?://|/|\\/|\./|\.\./|[a-z0-9._~-]+/)[^"'\s]+)["']`)
+	specURLPattern        = regexp.MustCompile(`(?is)(?:url|spec-?url|config-?url)\s*[:=]\s*["']([^"']*(?:openapi|swagger|api-docs|\.json|\.ya?ml)[^"']*)["']`)
+	swaggerBlockPattern   = regexp.MustCompile(`(?is)(?:SwaggerUIBundle|SwaggerUI)\s*\(`)
+	swaggerURLPattern     = regexp.MustCompile(`(?is)\b(?:url|spec-?url|config-?url)\s*[:=]\s*["']([^"']+)["']`)
+	redocURLPattern       = regexp.MustCompile(`(?is)\bRedoc\.init\s*\(\s*["']([^"']+)["']`)
+	globalIPv6Prefix      = netip.MustParsePrefix("2000::/3")
+	rejectedIPv4Prefixes  = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),
 		netip.MustParsePrefix("100.64.0.0/10"),
 		netip.MustParsePrefix("169.254.0.0/16"),
@@ -137,13 +141,13 @@ type apiCollectState struct {
 	htmlPages        int
 	scripts          int
 	docs             int
-	verified         int
 	fallback         int
 	bytes            int64
 	rawURLs          int
 	warnings         map[string]ScanWarning
 	candidates       []apiCandidate
 	documents        []model.APIDocument
+	unresolved       []model.APIUnresolvedExpression
 	pendingDocuments []apiDocumentCandidate
 }
 
@@ -170,18 +174,9 @@ func (c *APICollector) Discover(parent context.Context, req ScanRequest, asset m
 			state.warn("origin_rejected", err.Error())
 			continue
 		}
-		if origin.explicit {
-			for _, raw := range explicit {
-				u, err := url.Parse(raw)
-				if err == nil && originKey(u) == originKey(origin.url) {
-					state.addCandidate(apiCandidate{url: raw, method: http.MethodGet, source: "explicit", verification: "candidate", confidence: "high", evidence: newAPIEvidence("explicit", raw, "api_urls", raw)})
-				}
-			}
-		}
 		state.crawlOrigin(ctx, origin)
 	}
 	state.discoverFallbackDocuments(ctx)
-	state.verifyCandidates(ctx)
 	endpoints := mergeAPIEndpoints(state.candidates)
 	if len(endpoints) == maxAPIEndpoints && len(state.candidates) > maxAPIEndpoints {
 		state.warn("api_endpoint_cap", "API 엔드포인트 상한에 도달했습니다")
@@ -193,6 +188,57 @@ func (c *APICollector) Discover(parent context.Context, req ScanRequest, asset m
 	sort.Slice(warnings, func(i, j int) bool { return warnings[i].Code < warnings[j].Code })
 	sort.Slice(state.documents, func(i, j int) bool { return state.documents[i].URL < state.documents[j].URL })
 	return model.APIInventory{Performed: true, Endpoints: endpoints, Documents: state.documents}, warnings
+}
+
+// DiscoverInterface produces a self-contained interface artifact from admitted origins.
+// It fetches documents only; inventoried endpoint paths are never requested.
+func (c *APICollector) DiscoverInterface(parent context.Context, input InterfaceDiscoveryInput, reporter CapabilityReporter) (model.InterfaceArtifact, error) {
+	started := time.Now()
+	artifact := model.InterfaceArtifact{Meta: newArtifactMeta(model.CapabilityInterfaces, "interface_artifact", started), Origins: append(model.WebOriginSet(nil), input.Origins...)}
+	if input.Source != nil && artifactUsable(input.Source.Meta.Status) {
+		artifact.Meta.Inputs = []model.ArtifactRef{input.Source.Meta.Ref()}
+		if len(artifact.Origins) == 0 {
+			artifact.Origins = webOriginsFromService(input.Source, nil)
+		}
+	}
+	if len(artifact.Origins) == 0 {
+		finishArtifact(&artifact.Meta, time.Now(), 0, ErrMissingArtifact)
+		artifact.Finalize()
+		return artifact, ErrMissingArtifact
+	}
+	ctx, cancel := context.WithTimeout(parent, 90*time.Second)
+	defer cancel()
+	state := &apiCollectState{collector: c, req: ScanRequest{Target: input.Scope.Root, Mode: ScanModeActive, AllowPublic: input.Scope.AllowPublic}, allowed: make(map[string]bool), snapshots: make(map[string]apiSnapshot), warnings: make(map[string]ScanWarning)}
+	for _, admitted := range artifact.Origins {
+		u, err := url.Parse(admitted.URL)
+		if err != nil || u.Scheme == "" || u.Host == "" || len(state.origins) >= maxAPIOrigins {
+			continue
+		}
+		u.Path, u.RawPath, u.RawQuery, u.Fragment = "/", "", "", ""
+		state.origins = append(state.origins, apiOrigin{url: u, root: admitted.Source == "service", explicit: admitted.Explicit})
+		state.allowed[originKey(u)] = true
+	}
+	for _, origin := range state.origins {
+		if ctx.Err() != nil {
+			break
+		}
+		if err := state.admitHost(ctx, origin.url.Hostname()); err != nil {
+			state.warn("origin_rejected", err.Error())
+			continue
+		}
+		reportCapability(reporter, "interface-discovery", "info", "HTML/JavaScript/OpenAPI 근거 수집 중")
+		state.crawlOrigin(ctx, origin)
+	}
+	state.discoverFallbackDocuments(ctx)
+	artifact.Documents = append([]model.APIDocument(nil), state.documents...)
+	artifact.Endpoints = mergeAPIEndpoints(state.candidates)
+	artifact.Unresolved = append([]model.APIUnresolvedExpression(nil), state.unresolved...)
+	for _, warning := range state.warnings {
+		artifact.Meta.Warnings = append(artifact.Meta.Warnings, warning.Message)
+	}
+	finishArtifact(&artifact.Meta, time.Now(), len(artifact.Meta.Warnings), ctx.Err())
+	artifact.Finalize()
+	return artifact, ctx.Err()
 }
 
 func buildAPIOrigins(target string, asset model.Asset, explicit []string) []apiOrigin {
@@ -269,6 +315,48 @@ func buildAPIOrigins(target string, asset model.Asset, explicit []string) []apiO
 	return out
 }
 
+func webOriginsFromService(service *model.ServiceArtifact, explicit []string) model.WebOriginSet {
+	seen := make(map[string]bool)
+	var origins model.WebOriginSet
+	add := func(raw, source string, isExplicit bool) {
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return
+		}
+		u.Path, u.RawPath, u.RawQuery, u.Fragment = "/", "", "", ""
+		key := originKey(u)
+		if seen[key] || len(origins) >= maxAPIOrigins {
+			return
+		}
+		seen[key] = true
+		origins = append(origins, model.WebOrigin{URL: u.String(), Source: source, Explicit: isExplicit})
+	}
+	for _, raw := range explicit {
+		add(raw, "explicit", true)
+	}
+	if service != nil {
+		for _, port := range service.Inventory {
+			if !isHTTPService(port) {
+				continue
+			}
+			scheme := "http"
+			if isHTTPSService(port) {
+				scheme = "https"
+			}
+			host := port.Target
+			if strings.Contains(host, ":") {
+				host = "[" + strings.Trim(host, "[]") + "]"
+			}
+			if !((scheme == "http" && port.Number == 80) || (scheme == "https" && port.Number == 443)) {
+				host = net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port.Number))
+			}
+			add(scheme+"://"+host+"/", "service", false)
+		}
+	}
+	sort.Slice(origins, func(i, j int) bool { return origins[i].URL < origins[j].URL })
+	return origins
+}
+
 func isHTTPService(port model.Port) bool {
 	service := strings.ToLower(port.Service)
 	return strings.Contains(service, "http") || port.Number == 80 || port.Number == 443 || port.Number == 8000 || port.Number == 8080 || port.Number == 8443 || port.Number == 8888
@@ -300,7 +388,7 @@ func (s *apiCollectState) crawlOrigin(ctx context.Context, origin apiOrigin) {
 		if status < 200 || status >= 400 || !isHTMLContentType(contentType) {
 			continue
 		}
-		links, scripts, inline, docs, err := parseHTMLAPI(body, responseURL)
+		_, scripts, inline, docs, err := parseHTMLAPI(body, responseURL)
 		if err != nil {
 			s.warn("html_parse_failed", "HTML 파싱 일부가 실패했습니다")
 			continue
@@ -326,14 +414,6 @@ func (s *apiCollectState) crawlOrigin(ctx context.Context, origin apiOrigin) {
 				continue
 			}
 			s.extractJS(finalURL, string(js), "javascript")
-		}
-		if item.depth < 2 {
-			for _, raw := range links {
-				if sameOriginString(raw, origin.url.String()) && len(queue)+len(seen) < maxAPIRawURLs {
-					queue = append(queue, apiQueueItem{url: raw, depth: item.depth + 1})
-					s.rawURLs++
-				}
-			}
 		}
 	}
 	if len(queue) > 0 {
@@ -422,13 +502,26 @@ func (s *apiCollectState) extractJS(documentURL, source, sourceKind string) {
 	}
 	add := func(raw, method, locator, confidence string) {
 		raw, ok := decodeJSURL(raw)
-		if !ok || strings.ContainsAny(raw, "{}$`") {
+		if !ok {
+			return
+		}
+		if strings.ContainsAny(raw, "{}$`") {
+			s.addUnresolved(raw, method, documentURL, locator)
 			return
 		}
 		base, _ := url.Parse(documentURL)
 		resolved := resolveReference(base, raw)
 		if resolved == "" || !s.allowed[originKeyString(resolved)] {
 			return
+		}
+		if locator == "string" {
+			canonical, _ := canonicalAPIURL(resolved)
+			for _, candidate := range s.candidates {
+				existing, _ := canonicalAPIURL(candidate.url)
+				if existing == canonical {
+					return
+				}
+			}
 		}
 		s.addCandidate(apiCandidate{url: resolved, method: method, source: sourceKind, verification: "candidate", confidence: confidence, evidence: newAPIEvidence(sourceKind, documentURL, locator, raw)})
 	}
@@ -443,6 +536,15 @@ func (s *apiCollectState) extractJS(documentURL, source, sourceKind string) {
 		}
 		add(match[1], method, "fetch", "high")
 	}
+	for _, match := range jsDynamicFetchPattern.FindAllStringSubmatch(source, -1) {
+		method := "UNKNOWN"
+		if len(match) > 2 && match[2] != "" {
+			if methodMatch := jsMethodPattern.FindStringSubmatch(match[2]); len(methodMatch) == 2 {
+				method = strings.ToUpper(methodMatch[1])
+			}
+		}
+		s.addUnresolved(strings.TrimSpace(match[1]), method, documentURL, "fetch")
+	}
 	for _, match := range jsAxiosPattern.FindAllStringSubmatch(source, -1) {
 		method := strings.ToUpper(match[1])
 		if method == "" {
@@ -450,8 +552,54 @@ func (s *apiCollectState) extractJS(documentURL, source, sourceKind string) {
 		}
 		add(match[2], method, "axios", "high")
 	}
+	for _, match := range jsAxiosConfigPattern.FindAllStringSubmatch(source, -1) {
+		urlMatch := jsURLPropertyPattern.FindStringSubmatch(match[1])
+		if len(urlMatch) == 0 {
+			continue
+		}
+		method := "UNKNOWN"
+		if methodMatch := jsMethodPattern.FindStringSubmatch(match[1]); len(methodMatch) == 2 {
+			method = strings.ToUpper(methodMatch[1])
+		}
+		if urlMatch[1] != "" {
+			add(urlMatch[1], method, "axios.config", "high")
+		} else {
+			s.addUnresolved(urlMatch[2], method, documentURL, "axios.config")
+		}
+	}
 	for _, match := range jsXHRPattern.FindAllStringSubmatch(source, -1) {
 		add(match[2], strings.ToUpper(match[1]), "XMLHttpRequest.open", "high")
+	}
+	for _, match := range jsCallPattern.FindAllStringSubmatch(source, -1) {
+		expression := strings.TrimSpace(match[2])
+		if len(expression) > 1 && (expression[0] == '\'' || expression[0] == '"') {
+			continue
+		}
+		if strings.HasPrefix(expression, "{") {
+			continue
+		}
+		method := "UNKNOWN"
+		name := strings.ToLower(match[1])
+		if name == "fetch" {
+			continue
+		}
+		if dot := strings.LastIndex(name, "."); dot >= 0 && name[dot+1:] != "request" {
+			method = strings.ToUpper(name[dot+1:])
+		}
+		s.addUnresolved(expression, method, documentURL, match[1])
+	}
+	for _, match := range jsXHRCallPattern.FindAllStringSubmatch(source, -1) {
+		method := strings.Trim(strings.TrimSpace(match[1]), `"'`)
+		if method == "" || strings.ContainsAny(method, "{}$`()") {
+			method = "UNKNOWN"
+		} else {
+			method = strings.ToUpper(method)
+		}
+		expression := strings.TrimSpace(match[2])
+		if len(expression) > 1 && (expression[0] == '\'' || expression[0] == '"') {
+			continue
+		}
+		s.addUnresolved(expression, method, documentURL, "XMLHttpRequest.open")
 	}
 	for _, match := range jsURLPattern.FindAllStringSubmatch(source, -1) {
 		add(match[1], "UNKNOWN", "string", "low")
@@ -467,6 +615,27 @@ func (s *apiCollectState) extractJS(documentURL, source, sourceKind string) {
 	for _, resolved := range swaggerConfigURLs(source, base) {
 		s.addDocumentCandidate(resolved, sourceKind)
 	}
+}
+
+func (s *apiCollectState) addUnresolved(expression, method, documentURL, locator string) {
+	if len(s.unresolved) >= maxAPIEndpoints || expression == "" {
+		return
+	}
+	resolution := "dynamic"
+	if strings.Contains(expression, "${") || strings.ContainsAny(expression, "{}") {
+		resolution = "templated"
+	}
+	expression = truncateAPIText(redactAPIValue(expression))
+	if method == "" {
+		method = "UNKNOWN"
+	}
+	item := model.APIUnresolvedExpression{Resolution: resolution, Expression: expression, DocumentURL: redactAPIURL(documentURL), Locator: truncateAPIText(locator), Method: strings.ToUpper(method)}
+	for _, existing := range s.unresolved {
+		if existing == item {
+			return
+		}
+	}
+	s.unresolved = append(s.unresolved, item)
 }
 
 func swaggerConfigURLs(source string, base *url.URL) []string {
@@ -634,7 +803,11 @@ func (s *apiCollectState) fetchDocument(ctx context.Context, raw, source string)
 		} else {
 			doc.ParseStatus = "parsed"
 			for _, candidate := range candidates {
-				s.addCandidate(candidate)
+				if hasAPIPlaceholder(candidate.url) {
+					s.addUnresolved(candidate.url, candidate.method, finalURL, candidate.evidence.Locator)
+				} else {
+					s.addCandidate(candidate)
+				}
 			}
 		}
 	}
@@ -741,66 +914,6 @@ func parseOpenAPI(body []byte, documentURL string, allowed map[string]bool) (str
 		}
 	}
 	return version, out, nil
-}
-
-func (s *apiCollectState) verifyCandidates(ctx context.Context) {
-	type observation struct {
-		url         string
-		status      int
-		contentType string
-		observed    bool
-	}
-	seen := make(map[string]observation)
-	var observed []apiCandidate
-	for i := range s.candidates {
-		if ctx.Err() != nil {
-			break
-		}
-		candidate := &s.candidates[i]
-		if candidate.method != http.MethodGet || hasAPIPlaceholder(candidate.url) {
-			continue
-		}
-		canonical, err := canonicalAPIURL(candidate.url)
-		if err != nil {
-			continue
-		}
-		if prior, ok := seen[canonical]; ok {
-			if prior.observed {
-				observed = append(observed, observedCandidate(*candidate, prior.url, prior.status, prior.contentType))
-			}
-			continue
-		}
-		if s.verified >= maxAPIVerifications {
-			s.warn("api_verification_cap", "API 엔드포인트 확인 상한에 도달했습니다")
-			continue
-		}
-		s.verified++
-		_, finalURL, status, contentType, err := s.get(ctx, candidate.url, 64<<10)
-		if err != nil {
-			seen[canonical] = observation{}
-			continue
-		}
-		if !observedAPIStatus(status) {
-			seen[canonical] = observation{url: finalURL, status: status, contentType: contentType}
-			continue
-		}
-		seen[canonical] = observation{url: finalURL, status: status, contentType: contentType, observed: true}
-		observed = append(observed, observedCandidate(*candidate, finalURL, status, contentType))
-	}
-	s.candidates = append(s.candidates, observed...)
-}
-
-func observedCandidate(candidate apiCandidate, finalURL string, status int, contentType string) apiCandidate {
-	candidate.url = finalURL
-	candidate.verification = "observed"
-	candidate.confidence = "high"
-	candidate.evidence = newAPIEvidence("http_response", finalURL, "status", strconv.Itoa(status))
-	candidate.source += ":observed:" + strconv.Itoa(status) + ":" + contentType
-	return candidate
-}
-
-func observedAPIStatus(status int) bool {
-	return status >= 200 && status < 300 || status == 401 || status == 403 || status == 405 || status == 415 || status == 422 || status == 429 || status >= 500 && status < 600
 }
 
 func (s *apiCollectState) get(ctx context.Context, raw string, limit int64) ([]byte, string, int, string, error) {
@@ -1084,8 +1197,7 @@ func mergeAPIEndpoints(candidates []apiCandidate) []model.APIEndpoint {
 			endpoint = &model.APIEndpoint{URL: canonical, Path: u.EscapedPath(), Method: method, Verification: candidate.verification, Confidence: candidate.confidence}
 			byKey[key] = endpoint
 		}
-		parts := strings.SplitN(candidate.source, ":observed:", 2)
-		source := parts[0]
+		source := candidate.source
 		if !containsString(endpoint.Sources, source) {
 			endpoint.Sources = append(endpoint.Sources, source)
 		}
@@ -1097,16 +1209,6 @@ func mergeAPIEndpoints(candidates []apiCandidate) []model.APIEndpoint {
 		}
 		if confidenceRank(candidate.confidence) > confidenceRank(endpoint.Confidence) {
 			endpoint.Confidence = candidate.confidence
-		}
-		if candidate.verification == "observed" {
-			endpoint.Verified = true
-			if len(parts) == 2 {
-				statusType := strings.SplitN(parts[1], ":", 2)
-				endpoint.StatusCode, _ = strconv.Atoi(statusType[0])
-				if len(statusType) == 2 {
-					endpoint.ContentType = statusType[1]
-				}
-			}
 		}
 	}
 	out := make([]model.APIEndpoint, 0, len(byKey))
@@ -1283,6 +1385,6 @@ func containsAPIEvidence(values []model.APIEvidence, value model.APIEvidence) bo
 }
 
 func verificationRank(value string) int {
-	return map[string]int{"candidate": 1, "documented": 2, "observed": 3}[value]
+	return map[string]int{"candidate": 1, "documented": 2}[value]
 }
 func confidenceRank(value string) int { return map[string]int{"low": 1, "medium": 2, "high": 3}[value] }

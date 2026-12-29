@@ -40,6 +40,16 @@ func TestRunCLIMissingTarget(t *testing.T) {
 	}
 }
 
+func TestRunCLIRecognizesJSONV2Format(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"-format", "JSON-V2"}, strings.NewReader(""), &stdout, &stderr); code != 2 {
+		t.Fatalf("code = %d, stderr=%q", code, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "지원하지 않는 출력 형식") || !strings.Contains(stderr.String(), "target") {
+		t.Fatalf("json-v2 validation = %q", stderr.String())
+	}
+}
+
 func TestRunCLILegacyValidation(t *testing.T) {
 	tests := []struct {
 		name string

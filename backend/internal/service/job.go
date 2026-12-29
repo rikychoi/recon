@@ -51,6 +51,7 @@ type Job struct {
 	Sequence        uint64
 	Warnings        []ScanWarning
 	Result          *model.ScanResult
+	Run             *model.RunRecord
 	Error           *JobError
 }
 
@@ -410,6 +411,11 @@ func (m *JobManager) runJob(id string) {
 	}
 	entry.job.FinishedAt = m.now()
 	entry.cancel, entry.ctx = nil, nil
+	if outcome.Record != nil {
+		record := outcome.Record.Clone()
+		entry.job.Run = &record
+		entry.job.Warnings = append([]ScanWarning(nil), outcome.Warnings...)
+	}
 	if entry.job.CancelRequested || (errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)) {
 		entry.job.State = JobCanceled
 		m.publishLocked(entry, JobEvent{Type: "state", State: JobCanceled, Message: "작업이 취소되었습니다"})
@@ -431,6 +437,9 @@ func (m *JobManager) runJob(id string) {
 	}
 	entry.job.State = JobSucceeded
 	result := cloneResult(outcome.Result)
+	if entry.job.Run != nil {
+		result = model.ProjectLegacy(*entry.job.Run)
+	}
 	entry.job.Result = &result
 	entry.job.Warnings = append([]ScanWarning(nil), outcome.Warnings...)
 	for i := range outcome.Warnings {
@@ -603,6 +612,10 @@ func cloneJob(job Job) Job {
 	if job.Result != nil {
 		result := cloneResult(*job.Result)
 		job.Result = &result
+	}
+	if job.Run != nil {
+		record := job.Run.Clone()
+		job.Run = &record
 	}
 	if job.Error != nil {
 		copyError := *job.Error

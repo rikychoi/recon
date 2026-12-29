@@ -90,6 +90,8 @@ func (h *WebHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.jobs(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/v1/jobs/"):
 		h.jobAPI(w, r)
+	case strings.HasPrefix(r.URL.Path, "/api/v2/jobs/"):
+		h.jobV2API(w, r)
 	default:
 		h.writeError(w, http.StatusNotFound, "not_found", "경로를 찾을 수 없습니다", nil)
 	}
@@ -442,6 +444,82 @@ func jobStatus(job service.Job) map[string]any {
 		status["api"] = job.Result.API
 	}
 	return status
+}
+
+func (h *WebHandler) jobV2API(w http.ResponseWriter, r *http.Request) {
+	if !h.requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	if len(r.URL.Query()) != 0 {
+		h.writeError(w, http.StatusBadRequest, "bad_query", "지원하지 않는 쿼리입니다", nil)
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v2/jobs/")
+	parts := strings.Split(rest, "/")
+	if len(parts) < 1 || len(parts) > 3 || !jobIDPattern.MatchString(parts[0]) {
+		h.writeError(w, http.StatusNotFound, "not_found", "경로를 찾을 수 없습니다", nil)
+		return
+	}
+	job, err := h.manager.Get(parts[0])
+	if err != nil {
+		h.writeError(w, http.StatusNotFound, "not_found", err.Error(), nil)
+		return
+	}
+	if job.Run == nil {
+		h.writeError(w, http.StatusConflict, "run_unavailable", "아직 공개된 v2 실행 기록이 없습니다", nil)
+		return
+	}
+	if len(parts) == 1 {
+		h.writeJSON(w, http.StatusOK, map[string]any{"schema_version": job.Run.SchemaVersion, "id": job.ID, "request": job.Run.Request, "state": job.State, "manifest": job.Run.Manifest, "warnings": job.Run.Warnings, "started_at": job.Run.StartedAt, "finished_at": job.Run.FinishedAt, "links": map[string]string{"result": "/api/v2/jobs/" + job.ID + "/result", "artifacts": "/api/v2/jobs/" + job.ID + "/artifacts"}})
+		return
+	}
+	switch parts[1] {
+	case "result":
+		if len(parts) != 2 {
+			h.writeError(w, http.StatusNotFound, "not_found", "경로를 찾을 수 없습니다", nil)
+			return
+		}
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="recon-%s-v2.json"`, job.ID))
+		h.writeJSON(w, http.StatusOK, job.Run)
+	case "artifacts":
+		if len(parts) == 2 {
+			h.writeJSON(w, http.StatusOK, job.Run.Artifacts)
+			return
+		}
+		var artifact any
+		switch parts[2] {
+		case "assets":
+			if job.Run.Artifacts.Assets != nil {
+				artifact = job.Run.Artifacts.Assets
+			}
+		case "services":
+			if job.Run.Artifacts.Services != nil {
+				artifact = job.Run.Artifacts.Services
+			}
+		case "interfaces":
+			if job.Run.Artifacts.Interfaces != nil {
+				artifact = job.Run.Artifacts.Interfaces
+			}
+		case "findings":
+			if job.Run.Artifacts.Findings != nil {
+				artifact = job.Run.Artifacts.Findings
+			}
+		case "enrichment":
+			if job.Run.Artifacts.Enrichment != nil {
+				artifact = job.Run.Artifacts.Enrichment
+			}
+		default:
+			h.writeError(w, http.StatusNotFound, "not_found", "artifact를 찾을 수 없습니다", nil)
+			return
+		}
+		if artifact == nil {
+			h.writeError(w, http.StatusConflict, "artifact_unavailable", "artifact가 생성되지 않았습니다", nil)
+			return
+		}
+		h.writeJSON(w, http.StatusOK, artifact)
+	default:
+		h.writeError(w, http.StatusNotFound, "not_found", "경로를 찾을 수 없습니다", nil)
+	}
 }
 
 func (h *WebHandler) cancel(w http.ResponseWriter, id string) {

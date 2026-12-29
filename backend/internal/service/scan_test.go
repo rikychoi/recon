@@ -120,7 +120,7 @@ type orderedAPIDiscoverer struct{ order *[]string }
 
 func (d orderedAPIDiscoverer) Discover(context.Context, ScanRequest, model.Asset, []string) (model.APIInventory, []ScanWarning) {
 	*d.order = append(*d.order, "discovery")
-	return model.APIInventory{Performed: true, Endpoints: []model.APIEndpoint{{URL: "http://127.0.0.1/v1", Method: http.MethodGet, Verified: true, Verification: "observed"}}}, nil
+	return model.APIInventory{Performed: true, Endpoints: []model.APIEndpoint{{URL: "http://127.0.0.1/v1", Method: http.MethodGet, Verification: "documented"}}}, nil
 }
 
 type orderedAPIScanner struct{ order *[]string }
@@ -137,19 +137,19 @@ func (b orderedPlanBuilder) Build(context.Context, ScanRequest, io.Writer) (*Sca
 	return &ScanPlan{Orchestrator: orch, Discovery: orderedAPIDiscoverer{order: b.order}, API: orderedAPIScanner{order: b.order}}, nil
 }
 
-func TestScanRunnerBuildsInventoryBeforeEndpointNuclei(t *testing.T) {
+func TestScanRunnerDoesNotPromoteDiscoveryEndpointsToNuclei(t *testing.T) {
 	var order []string
 	runner := NewScanRunner(orderedPlanBuilder{order: &order})
 	outcome, err := runner.Run(context.Background(), ScanRequest{Target: "127.0.0.1", Mode: ScanModeActive, Timeout: time.Second}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"host-wide", "discovery", "endpoint-nuclei"}
+	want := []string{"host-wide"}
 	if !reflect.DeepEqual(order, want) {
 		t.Fatalf("execution order = %#v, want %#v", order, want)
 	}
-	if !outcome.Result.API.Performed || !outcome.Result.API.Endpoints[0].Verified {
-		t.Fatalf("API inventory = %#v", outcome.Result.API)
+	if outcome.Result.API.Performed {
+		t.Fatalf("legacy untyped discovery must not be invoked by typed runner: %#v", outcome.Result.API)
 	}
 }
 

@@ -12,6 +12,45 @@
     if (!response.ok) throw new Error(payload?.error?.message || `요청 실패 (${response.status})`);
     return payload;
   };
+  const renderCapabilities = async () => {
+    const capabilities = document.getElementById('capabilities');
+    if (!capabilities) return;
+    try {
+      const run = await requestJSON(`/api/v2/jobs/${jobID}`);
+      capabilities.replaceChildren(...(run.manifest || []).map((item) => {
+        const li = document.createElement('li');
+        li.textContent = `${item.capability}: ${item.status}${item.warning ? ` — ${item.warning}` : ''}`;
+        return li;
+      }));
+      try {
+        const artifact = await requestJSON(`/api/v2/jobs/${jobID}/artifacts/interfaces`);
+        const counts = document.getElementById('api-counts');
+        const documents = document.getElementById('api-documents');
+        const endpoints = document.getElementById('api-endpoints');
+        const unresolved = document.getElementById('api-unresolved');
+        if (counts) counts.textContent = `엔드포인트 ${(artifact.endpoints || []).length}개, 문서 ${(artifact.documents || []).length}개, 미해결 ${(artifact.unresolved || []).length}개`;
+        if (documents) documents.replaceChildren(...(artifact.documents || []).map((item) => {
+          const li = document.createElement('li');
+          li.textContent = `${item.url} — ${item.format}/${item.parse_status}${item.version ? ` (${item.version})` : ''}`;
+          return li;
+        }));
+        if (endpoints) endpoints.replaceChildren(...(artifact.endpoints || []).map((item) => {
+          const li = document.createElement('li');
+          li.textContent = `${item.method} ${item.url} — ${item.verification}/${item.confidence}`;
+          return li;
+        }));
+        if (unresolved) unresolved.replaceChildren(...(artifact.unresolved || []).map((item) => {
+          const li = document.createElement('li');
+          li.textContent = `${item.method || 'UNKNOWN'} ${item.expression} — ${item.resolution} @ ${item.document_url}`;
+          return li;
+        }));
+      } catch (_) {
+        // Interface discovery may be not requested or skipped for missing input.
+      }
+    } catch (_) {
+      // A v2 record is published atomically when at least one artifact is available.
+    }
+  };
   const form = document.getElementById('scan-form');
   if (form) {
     form.addEventListener('submit', async (event) => {
@@ -52,8 +91,9 @@
       const counts = document.getElementById('api-counts');
       const documents = document.getElementById('api-documents');
       const endpoints = document.getElementById('api-endpoints');
+      renderCapabilities();
       if (counts && job.api) {
-        counts.textContent = `엔드포인트 ${job.counts?.api_endpoints || 0}개 (검증 ${job.counts?.verified_api_endpoints || 0}개), 문서 ${job.counts?.api_documents || 0}개`;
+        counts.textContent = `엔드포인트 ${job.counts?.api_endpoints || 0}개, 문서 ${job.counts?.api_documents || 0}개`;
         documents.replaceChildren(...(job.api.documents || []).map((item) => {
           const li = document.createElement('li');
           li.textContent = `${item.url} — ${item.format}/${item.parse_status}${item.version ? ` (${item.version})` : ''}`;

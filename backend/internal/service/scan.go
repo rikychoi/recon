@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +45,7 @@ type ScanWarning struct {
 // ScanOutcome은 스캔 결과와 비치명 경고를 함께 반환한다.
 type ScanOutcome struct {
 	Result   model.ScanResult
+	Record   *model.RunRecord
 	Warnings []ScanWarning
 }
 
@@ -145,6 +148,7 @@ func (r *DefaultScanRunner) Run(parent context.Context, req ScanRequest, sink Pr
 		return ScanOutcome{}, err
 	}
 	req.Target, req.APIURLs = target, urls
+	scope := ScopeDecision{Root: target, AllowPublic: req.AllowPublic}
 
 	writer := newProgressLineWriter(pub)
 	plan, err := r.builder.Build(ctx, req, writer)
@@ -153,88 +157,281 @@ func (r *DefaultScanRunner) Run(parent context.Context, req ScanRequest, sink Pr
 	}
 	defer plan.Close()
 
-	pub.event("discovery", "info", "자산 탐색 시작")
-	if req.Mode == ScanModeActive {
-		pub.event("active-scan", "info", "능동 점검 시작")
+	started := r.now()
+	record := model.RunRecord{SchemaVersion: "2.0", ID: fmt.Sprintf("run-%d", started.UnixNano()), Request: model.RunRequestSummary{Target: req.Target, Profile: string(req.Mode), ApprovedURLSubjects: append([]string(nil), req.APIURLs...), AllowPublic: req.AllowPublic}, StartedAt: started}
+	record.Manifest = newExecutionManifest(req.Mode)
+	outcome := ScanOutcome{Record: &record, Warnings: append([]ScanWarning(nil), plan.Warnings...)}
+	for _, warning := range plan.Warnings {
+		record.Warnings = append(record.Warnings, warning.Message)
 	}
-	result, err := plan.Orchestrator.Run(ctx, req.Target)
-	if err != nil {
-		return ScanOutcome{}, err
+	reporter := capabilityProgressReporter{publisher: pub}
+	var runErrors []error
+
+	if plan.Assets == nil && plan.Orchestrator != nil {
+		plan.Assets = &assetCapability{dns: plan.Orchestrator.dns, subs: plan.Orchestrator.subs, now: r.now}
 	}
-	if err := ctx.Err(); err != nil {
-		return ScanOutcome{}, err
+	if plan.Assets == nil {
+		setCapabilityState(&record, model.CapabilityAssets, model.CapabilityFailed, r.now(), nil, "capability unavailable")
+		return outcome, errors.New("asset discovery capability unavailable")
+	}
+	setCapabilityState(&record, model.CapabilityAssets, model.CapabilityRunning, r.now(), nil, "")
+	asset, assetErr := plan.Assets.Discover(ctx, AssetDiscoveryInput{Root: req.Target}, reporter)
+	normalizeCanceledArtifact(&asset.Meta, assetErr, r.now())
+	record.Artifacts.Assets = &asset
+	appendArtifactWarnings(&outcome, &record, asset.Meta)
+	setCapabilityState(&record, model.CapabilityAssets, capabilityStatus(asset.Meta.Status), r.now(), refPointer(asset.Meta.Ref()), "")
+	if assetErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return finishOutcome(outcome, record, r.now()), ctxErr
+		}
+		if isContextError(assetErr) {
+			return finishOutcome(outcome, record, r.now()), assetErr
+		}
+		runErrors = append(runErrors, fmt.Errorf("asset discovery: %w", assetErr))
+	}
+	if req.Mode == ScanModePassive {
+		record.FinishedAt = r.now()
+		record.Finalize()
+		outcome.Record = cloneRunPointer(record)
+		outcome.Result = model.ProjectLegacy(record)
+		finalizeOutcomeWarnings(&outcome)
+		pub.event("complete", "info", "점검 완료")
+		return outcome, errors.Join(runErrors...)
 	}
 
-	outcome := ScanOutcome{Result: result, Warnings: append([]ScanWarning(nil), plan.Warnings...)}
-	if req.Mode == ScanModeActive && plan.Discovery != nil {
-		pub.event("api-discovery", "info", "HTML/JavaScript/OpenAPI 근거 수집 시작")
-		inventory, warnings := plan.Discovery.Discover(ctx, req, outcome.Result.Asset, req.APIURLs)
-		outcome.Result.API = inventory
-		outcome.Warnings = append(outcome.Warnings, warnings...)
-		if err := ctx.Err(); err != nil {
-			return ScanOutcome{}, err
+	var serviceSource *model.ServiceArtifact
+	if !artifactUsable(asset.Meta.Status) {
+		setCapabilityState(&record, model.CapabilityServices, model.CapabilitySkippedMissingInput, r.now(), nil, "usable asset artifact unavailable")
+	} else {
+		if plan.Services == nil && plan.Orchestrator != nil {
+			plan.Services = &serviceCapability{port: plan.Orchestrator.port, resolver: plan.Orchestrator.resolver, allowPublic: req.AllowPublic, now: r.now}
 		}
-	}
-	apiTargets := nucleiAPIURLs(req.APIURLs, outcome.Result.API.Endpoints)
-	if len(apiTargets) > 0 && plan.API != nil {
-		pub.event("api-scan", "info", "검증된 API URL 점검 시작")
-		vulns, apiErr := plan.API.ScanURLs(ctx, apiTargets)
-		if apiErr != nil {
-			if err := ctx.Err(); err != nil {
-				return ScanOutcome{}, err
-			}
-			outcome.Warnings = append(outcome.Warnings, ScanWarning{Code: "api_scan_failed", Message: apiErr.Error()})
-			pub.event("api-scan", "warning", "API URL 점검 실패: "+apiErr.Error())
+		if plan.Services == nil {
+			setCapabilityState(&record, model.CapabilityServices, model.CapabilityFailed, r.now(), nil, "capability unavailable")
+			runErrors = append(runErrors, errors.New("service discovery capability unavailable"))
 		} else {
-			outcome.Result.Vulnerabilities = append(outcome.Result.Vulnerabilities, vulns...)
+			setCapabilityState(&record, model.CapabilityServices, model.CapabilityRunning, r.now(), nil, "")
+			services, serviceErr := plan.Services.Discover(ctx, ServiceDiscoveryInput{Source: &asset, Scope: scope}, reporter)
+			normalizeCanceledArtifact(&services.Meta, serviceErr, r.now())
+			record.Artifacts.Services = &services
+			appendArtifactWarnings(&outcome, &record, services.Meta)
+			setCapabilityState(&record, model.CapabilityServices, capabilityStatus(services.Meta.Status), r.now(), refPointer(services.Meta.Ref()), "")
+			if serviceErr != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return finishOutcome(outcome, record, r.now()), ctxErr
+				}
+				if isContextError(serviceErr) {
+					return finishOutcome(outcome, record, r.now()), serviceErr
+				}
+				runErrors = append(runErrors, fmt.Errorf("service discovery: %w", serviceErr))
+			}
+			if artifactUsable(services.Meta.Status) {
+				serviceSource = &services
+			} else if serviceErr == nil {
+				runErrors = append(runErrors, errors.New("service discovery produced an unusable artifact"))
+			}
 		}
 	}
-	if plan.Enricher != nil && len(outcome.Result.Vulnerabilities) > 0 {
-		pub.event("enrichment", "info", "EPSS/KEV 보강 시작")
-		outcome.Result.Vulnerabilities = plan.Enricher.Enrich(ctx, outcome.Result.Vulnerabilities)
-		if err := ctx.Err(); err != nil {
-			return ScanOutcome{}, err
+
+	origins := webOriginsFromService(serviceSource, req.APIURLs)
+	if plan.Interfaces == nil {
+		setCapabilityState(&record, model.CapabilityInterfaces, model.CapabilitySkippedMissingInput, r.now(), nil, "capability unavailable")
+	} else if len(origins) == 0 {
+		setCapabilityState(&record, model.CapabilityInterfaces, model.CapabilitySkippedMissingInput, r.now(), nil, "missing_artifact")
+	} else {
+		setCapabilityState(&record, model.CapabilityInterfaces, model.CapabilityRunning, r.now(), nil, "")
+		interfaces, interfaceErr := plan.Interfaces.DiscoverInterface(ctx, InterfaceDiscoveryInput{Source: serviceSource, Origins: origins, Scope: scope}, reporter)
+		normalizeCanceledArtifact(&interfaces.Meta, interfaceErr, r.now())
+		record.Artifacts.Interfaces = &interfaces
+		appendArtifactWarnings(&outcome, &record, interfaces.Meta)
+		setCapabilityState(&record, model.CapabilityInterfaces, capabilityStatus(interfaces.Meta.Status), r.now(), refPointer(interfaces.Meta.Ref()), "")
+		if interfaceErr != nil && !errors.Is(interfaceErr, ErrMissingArtifact) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return finishOutcome(outcome, record, r.now()), ctxErr
+			}
+			if isContextError(interfaceErr) {
+				return finishOutcome(outcome, record, r.now()), interfaceErr
+			}
+			runErrors = append(runErrors, fmt.Errorf("interface discovery: %w", interfaceErr))
 		}
 	}
-	outcome.Result.Vulnerabilities = filterOutInfo(outcome.Result.Vulnerabilities)
-	sortVulns(outcome.Result.Vulnerabilities)
-	outcome.Result.FinishedAt = r.now()
+
+	if plan.Assessment == nil && plan.Orchestrator != nil {
+		plan.Assessment = &assessmentCapability{vulnerability: plan.Orchestrator.vuln, api: plan.API, takeover: plan.Orchestrator.takeover, now: r.now}
+	}
+	approved := make([]model.ApprovedURLSubject, 0, len(req.APIURLs))
+	for _, raw := range req.APIURLs {
+		approved = append(approved, model.ApprovedURLSubject{URL: raw})
+	}
+	if plan.Assessment == nil {
+		setCapabilityState(&record, model.CapabilityAssessment, model.CapabilitySkippedMissingInput, r.now(), nil, "capability unavailable")
+	} else if (serviceSource == nil || len(serviceSource.Targets) == 0) && len(approved) == 0 {
+		setCapabilityState(&record, model.CapabilityAssessment, model.CapabilitySkippedMissingInput, r.now(), nil, "missing_artifact")
+	} else {
+		setCapabilityState(&record, model.CapabilityAssessment, model.CapabilityRunning, r.now(), nil, "")
+		assessmentInput := AssessmentInput{Source: serviceSource, ApprovedURLSubjects: approved}
+		if serviceSource != nil {
+			assessmentInput.Assets = &asset
+		}
+		findings, findingErr := plan.Assessment.Assess(ctx, assessmentInput, reporter)
+		normalizeCanceledArtifact(&findings.Meta, findingErr, r.now())
+		record.Artifacts.Findings = &findings
+		appendArtifactWarnings(&outcome, &record, findings.Meta)
+		setCapabilityState(&record, model.CapabilityAssessment, capabilityStatus(findings.Meta.Status), r.now(), refPointer(findings.Meta.Ref()), "")
+		if findingErr != nil && !errors.Is(findingErr, ErrMissingArtifact) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return finishOutcome(outcome, record, r.now()), ctxErr
+			}
+			if isContextError(findingErr) {
+				return finishOutcome(outcome, record, r.now()), findingErr
+			}
+			runErrors = append(runErrors, fmt.Errorf("vulnerability assessment: %w", findingErr))
+		}
+	}
+
+	if plan.Enrichment == nil && plan.Enricher != nil {
+		plan.Enrichment = &enrichmentCapability{enricher: plan.Enricher, now: r.now}
+	}
+	if plan.Enrichment == nil || record.Artifacts.Findings == nil || !artifactUsable(record.Artifacts.Findings.Meta.Status) {
+		setCapabilityState(&record, model.CapabilityEnrichment, model.CapabilitySkippedMissingInput, r.now(), nil, "usable finding artifact unavailable")
+	} else {
+		setCapabilityState(&record, model.CapabilityEnrichment, model.CapabilityRunning, r.now(), nil, "")
+		enriched, enrichmentErr := plan.Enrichment.EnrichFindings(ctx, EnrichmentInput{Source: record.Artifacts.Findings}, reporter)
+		normalizeCanceledArtifact(&enriched.Meta, enrichmentErr, r.now())
+		record.Artifacts.Enrichment = &enriched
+		appendArtifactWarnings(&outcome, &record, enriched.Meta)
+		setCapabilityState(&record, model.CapabilityEnrichment, capabilityStatus(enriched.Meta.Status), r.now(), refPointer(enriched.Meta.Ref()), "")
+		if enrichmentErr != nil && !errors.Is(enrichmentErr, ErrMissingArtifact) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return finishOutcome(outcome, record, r.now()), ctxErr
+			}
+			if isContextError(enrichmentErr) {
+				return finishOutcome(outcome, record, r.now()), enrichmentErr
+			}
+			runErrors = append(runErrors, fmt.Errorf("finding enrichment: %w", enrichmentErr))
+		}
+	}
+
+	record.FinishedAt = r.now()
+	record.Finalize()
+	outcome.Record = cloneRunPointer(record)
+	outcome.Result = model.ProjectLegacy(record)
+	finalizeOutcomeWarnings(&outcome)
 	pub.event("complete", "info", "점검 완료")
-	return outcome, nil
+	return outcome, errors.Join(runErrors...)
 }
 
-func nucleiAPIURLs(explicit []string, endpoints []model.APIEndpoint) []string {
-	verified := make(map[string]string)
-	for _, endpoint := range endpoints {
-		if !endpoint.Verified || hasAPIPlaceholder(endpoint.URL) {
-			continue
-		}
-		if canonical, err := canonicalAPIURL(endpoint.URL); err == nil {
-			verified[canonical] = canonical
-		}
+type capabilityProgressReporter struct{ publisher *progressPublisher }
+
+func (r capabilityProgressReporter) Report(phase, level, message string) {
+	if r.publisher != nil {
+		r.publisher.event(phase, level, message)
 	}
-	seen := make(map[string]bool)
-	out := make([]string, 0, 50)
-	add := func(raw string) {
-		canonical, err := canonicalAPIURL(raw)
-		if err != nil || verified[canonical] == "" || seen[canonical] || len(out) >= 50 {
-			return
+}
+
+func newExecutionManifest(mode ScanMode) []model.CapabilityExecution {
+	capabilities := []model.CapabilityID{model.CapabilityAssets, model.CapabilityServices, model.CapabilityInterfaces, model.CapabilityAssessment, model.CapabilityEnrichment}
+	out := make([]model.CapabilityExecution, 0, len(capabilities))
+	for _, capability := range capabilities {
+		status := model.CapabilityRequested
+		if mode == ScanModePassive && capability != model.CapabilityAssets {
+			status = model.CapabilityNotRequested
 		}
-		seen[canonical] = true
-		out = append(out, verified[canonical])
-	}
-	for _, raw := range explicit {
-		add(raw)
-	}
-	for _, endpoint := range endpoints {
-		if containsString(endpoint.Sources, "explicit") {
-			add(endpoint.URL)
-		}
-	}
-	for _, endpoint := range endpoints {
-		add(endpoint.URL)
+		out = append(out, model.CapabilityExecution{Capability: capability, Status: status})
 	}
 	return out
+}
+
+func setCapabilityState(record *model.RunRecord, capability model.CapabilityID, status model.CapabilityStatus, at time.Time, artifact *model.ArtifactRef, warning string) {
+	for i := range record.Manifest {
+		if record.Manifest[i].Capability != capability {
+			continue
+		}
+		record.Manifest[i].Status = status
+		if status == model.CapabilityRunning {
+			record.Manifest[i].StartedAt = at
+		} else {
+			record.Manifest[i].FinishedAt = at
+		}
+		record.Manifest[i].Artifact = artifact
+		record.Manifest[i].Warning = warning
+		return
+	}
+}
+
+func capabilityStatus(status model.ArtifactStatus) model.CapabilityStatus {
+	switch status {
+	case model.ArtifactPartial:
+		return model.CapabilityPartial
+	case model.ArtifactFailed:
+		return model.CapabilityFailed
+	case model.ArtifactCanceled:
+		return model.CapabilityCanceled
+	default:
+		return model.CapabilityComplete
+	}
+}
+
+func refPointer(ref model.ArtifactRef) *model.ArtifactRef { return &ref }
+
+func appendArtifactWarnings(outcome *ScanOutcome, record *model.RunRecord, meta model.ArtifactMeta) {
+	for _, warning := range meta.Warnings {
+		outcome.Warnings = append(outcome.Warnings, ScanWarning{Code: string(meta.Producer) + "_partial", Message: warning})
+		record.Warnings = append(record.Warnings, warning)
+	}
+}
+
+func cloneRunPointer(record model.RunRecord) *model.RunRecord { clone := record.Clone(); return &clone }
+
+func finishOutcome(outcome ScanOutcome, record model.RunRecord, finished time.Time) ScanOutcome {
+	canceled := false
+	for _, execution := range record.Manifest {
+		if execution.Status == model.CapabilityCanceled {
+			canceled = true
+			break
+		}
+	}
+	for i := range record.Manifest {
+		if record.Manifest[i].Status != model.CapabilityRequested {
+			continue
+		}
+		record.Manifest[i].Status = model.CapabilitySkippedMissingInput
+		if canceled {
+			record.Manifest[i].Warning = "run context terminated before capability start"
+		} else {
+			record.Manifest[i].Warning = "required input unavailable"
+		}
+		record.Manifest[i].FinishedAt = finished
+	}
+	record.FinishedAt = finished
+	record.Finalize()
+	outcome.Record = cloneRunPointer(record)
+	outcome.Result = model.ProjectLegacy(record)
+	finalizeOutcomeWarnings(&outcome)
+	return outcome
+}
+
+func isContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func normalizeCanceledArtifact(meta *model.ArtifactMeta, err error, finished time.Time) {
+	if !isContextError(err) {
+		return
+	}
+	meta.Status = model.ArtifactCanceled
+	if meta.FinishedAt.IsZero() {
+		meta.FinishedAt = finished
+	}
+}
+
+func finalizeOutcomeWarnings(outcome *ScanOutcome) {
+	sort.Slice(outcome.Warnings, func(i, j int) bool {
+		if outcome.Warnings[i].Code != outcome.Warnings[j].Code {
+			return outcome.Warnings[i].Code < outcome.Warnings[j].Code
+		}
+		return outcome.Warnings[i].Message < outcome.Warnings[j].Message
+	})
 }
 
 type progressPublisher struct {

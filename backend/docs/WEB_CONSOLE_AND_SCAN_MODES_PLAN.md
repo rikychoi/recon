@@ -1,6 +1,6 @@
-# 웹 콘솔 및 스캔 모드 단순화 계획
+# 웹 콘솔, 스캔 프로필 및 composable artifact 설계
 
-> **상태: P1-P3 및 웹 기능 동등성 변경 구현 완료 / P4 보류**
+> **상태: P1-P3 및 독립 capability/artifact v2 구현 / 영속화·원격 다중 사용자 보류**
 >
 > 이 문서는 승인된 P1-P3 설계와 기능 변경의 구현 기록입니다. 현재 사용법은
 > `backend/README.md`를 기준으로 하며, P4 항목만 향후 별도 승인 대상입니다.
@@ -11,11 +11,9 @@ P1-P3 구현 결과는 다음과 같습니다.
 
 - `cmd/recon` CLI와 `cmd/recon-web` loopback 웹 콘솔을 제공합니다.
 - `internal/handler/cli.go`는 공개·legacy 플래그를 `ScanRequest`로 변환하며 스캐너를 직접 조립하지 않습니다.
-- `internal/service/orchestrator.go`의 `Recon`/`Orchestrator`가 도메인 기반 자산 식별과
-  자산별 병렬 점검 흐름을 실행합니다.
+- `ScanRunner`만 자산, 서비스, 인터페이스, 취약점 평가, 보강 capability를 조합합니다.
 - `internal/service/scanner.go`가 DNS, 서브도메인, 포트, 취약점 스캐너 인터페이스를 정의합니다.
-- 결과는 `internal/model/result.go`의 `ScanResult`로 모이고 `model/output.go`가 text/JSON으로
-  출력합니다.
+- canonical 결과는 `RunRecord`와 독립 artifact bundle이며, `ScanResult`는 성공한 v1 소비자를 위한 projection입니다.
 - `ScanRunner`, `ScanPlanBuilder`, `APIScanner`, 작업 관리자와 웹 핸들러가 구현되었습니다.
 
 기능별 CLI 플래그가 늘어난 상태에서 API 경로 점검과 웹 콘솔을 각자 조립하면 실행 정책이
@@ -28,8 +26,8 @@ CLI와 웹 사이에서 달라질 수 있습니다. 따라서 먼저 `passive`/`
 
 - 사용자가 선택하는 스캔 기능을 `passive` 또는 `active` 두 모드로 제한합니다.
 - CLI와 웹 콘솔이 같은 `ScanRequest`, `ScanRunner`, `ScanPlanBuilder`를 사용합니다.
-- active 모드에서 노출된 HTML·JavaScript·OpenAPI JSON 근거로 API 인벤토리를 만들고, 실제
-  응답이 관찰된 구체적 URL만 별도 nuclei 경계로 전달합니다.
+- active 모드에서 노출된 HTML·JavaScript·OpenAPI JSON 근거로 API 인벤토리를 만들되 발견한
+  endpoint 경로는 요청하거나 nuclei로 승격하지 않습니다. 명시적으로 승인된 URL만 평가합니다.
 - 웹 요청은 비동기 작업으로 실행하고 상태, 진행 상황, 취소, 결과 다운로드를 제공합니다.
 - 현재 `ScanResult`와 text/JSON 보고서 흐름을 가능한 한 유지합니다.
 - 기본 안전장치, 실행 상한, 취소 전파와 테스트 기준을 구현 전에 명시합니다.
@@ -56,7 +54,7 @@ CLI와 웹 사이에서 달라질 수 있습니다. 따라서 먼저 `passive`/`
 
 ## 4. 구현 아키텍처와 데이터 흐름
 
-아래 구조는 P1-P3에서 구현되었습니다.
+현재 구조는 다음과 같습니다.
 
 ```text
 cmd/recon ───────> CLI handler ──┐
@@ -64,16 +62,16 @@ cmd/recon ───────> CLI handler ──┐
 cmd/recon-web ───> Web handler ──┘          │
                                             v
                                   service.ScanPlanBuilder
-                                      │            │
-                                      v            v
-                              existing Orchestrator  APIScanner
-                                      │            │
-                                      └─────┬──────┘
+                                            │
                                             v
-                                     model.ScanResult
-                                      │            │
-                                      v            v
-                               CLI formatter   web response/download
+                      assets -> services -> interfaces -> assessment -> enrichment
+                          │          │             │             │            │
+                          v          v             v             v            v
+                     independent self-describing immutable artifacts + manifest
+                                            │
+                              ┌─────────────┴─────────────┐
+                              v                           v
+                    v1 ScanResult projection       v2 artifact export
 ```
 
 공유 경계의 원칙은 다음과 같습니다.
@@ -82,8 +80,9 @@ cmd/recon-web ───> Web handler ──┘          │
 2. `ScanRunner`가 timeout/cancel/progress 생명주기를 소유합니다.
 3. `ScanPlanBuilder`만 모드에서 실제 스캐너 구성을 결정합니다. 어댑터가 스캐너를 직접
    선택하지 않습니다.
-4. 기존 `Orchestrator`는 도메인/자산 흐름을 담당하고, API URL은 별도 `APIScanner`가 담당합니다.
-5. 두 실행 결과는 기존 `ScanResult`로 취합하며 CLI와 웹이 같은 결과 의미를 공유합니다.
+4. producer capability는 뒤 단계 패키지나 구현을 호출하지 않으며 runner만 handoff를 소유합니다.
+5. service artifact 완성 전에는 interface와 assessment를 시작하지 않습니다. interface artifact는 assessment 입력이 아닙니다.
+6. 기존 `ScanResult`와 text/JSON은 artifact의 v1 projection이며 `json-v2`와 `/api/v2`가 canonical 계약을 노출합니다.
 6. CLI와 웹은 서로를 실행하지 않고, 스캔 정책을 복제하지 않습니다.
 
 ### 공유 선언
@@ -143,15 +142,14 @@ type APIScanner interface {
 | `internal/handler/templates/`, `internal/handler/static/` | `embed` 대상 서버 렌더링 자산 | 구현 |
 | `cmd/recon-web/main.go` | loopback 전용 웹 프로세스 진입점 | 구현 |
 
-기존 `Orchestrator`, 스캐너 인터페이스와 `ScanResult`를 재사용합니다. P1에서 CLI 조립을
-공유 runner/plan 경계로 옮기고 P2에서 승인된 두 모드 정책을 적용했습니다.
+기존 scanner 구현은 typed capability 내부에서 재사용하지만 기존 interleaved `Orchestrator.Run`은 기본 runner의 조합 경로가 아닙니다.
 
 ## 5. 스캔 모드와 API 점검 계약
 
 ### `passive` (기본)
 
-`passive`는 저영향 자산 탐색 모드입니다. DNS 레코드, 서브도메인, dangling CNAME과 현재
-TLS 인증서 SAN 탐색을 공인 IP 가드 아래 수행합니다. DNS 질의와 허용된 대상에 대한 TLS
+`passive`는 저영향 자산 탐색 모드입니다. DNS 레코드, 서브도메인과 현재
+TLS 인증서 SAN 탐색을 공인 IP 가드 아래 수행하고 `AssetArtifact`만 만듭니다. DNS 질의와 허용된 대상에 대한 TLS
 handshake가 발생할 수 있으므로 **완전한 비접촉(contactless) 모드가 아닙니다.**
 
 다음은 수행하지 않습니다.
@@ -169,7 +167,7 @@ handshake가 발생할 수 있으므로 **완전한 비접촉(contactless) 모�
 - nuclei 취약점 점검
 - 제품별 Metasploit 모듈 검색과 `check`만 수행하는 `MSFSearch`
 - 노출된 HTML·JavaScript·OpenAPI JSON의 제한된 API 근거 탐색
-- 명시적 시드 우선으로 실제 응답이 관찰된 구체적 URL에 대한 `APIScanner`/nuclei 점검
+- 별도로 검증·승인한 명시 URL subject에 대한 `APIScanner`/nuclei 점검
 
 실제 exploit을 실행할 수 있었던 `MetasploitScanner` 구현과 production 경로는 제거했습니다. 웹에서는
 `confirm_active`와 `confirm_authorized`가 모두 참이어야 active 작업을 생성합니다.
@@ -178,9 +176,10 @@ handshake가 발생할 수 있으므로 **완전한 비접촉(contactless) 모�
 
 - 입력은 선택적인 반복 가능 **명시적 절대 HTTP(S) URL/경로 시드**를 받습니다.
 - API URL은 active 모드에서만 허용합니다. passive와 함께 입력하면 검증 오류로 거부합니다.
-- 같은 origin의 HTML과 JavaScript를 제한적으로 수집하고 정적 문자열 근거만 분석합니다.
+- 승인 origin 루트 HTML, 그 문서의 `script src`, 명시적 spec 참조와 bounded spec fallback만 수집합니다. endpoint로 뒤늦게 판명될 수 있는 일반 anchor는 따라가지 않습니다.
 - Swagger 2와 OpenAPI 3.0/3.1 JSON을 해석하며 YAML은 unsupported로 기록합니다.
-- 구체적인 GET 후보만 확인합니다. 비 GET 동작, template 경로, 404/410은 nuclei로 넘기지 않습니다.
+- collector는 후보 endpoint에 확인 요청을 보내지 않습니다. 정적으로 알려진 모든 method를 보존하고 미해결 template/dynamic 표현식은 bounded/redacted evidence로 기록합니다.
+- 발견 endpoint는 nuclei로 넘기지 않습니다. 명시 URL만 discovery preflight 없이 별도 assessment 입력이 됩니다.
 - URL의 호스트는 대상과 같거나 같은 대상의 서브도메인이어야 합니다.
 - userinfo(`user:pass@host`)와 fragment(`#...`)가 있는 URL은 거부합니다.
 - URL이 해석한 IP에도 기존 공인 IP 가드를 적용합니다. 공인 대상은 `allow_public`과 권한 확인이
@@ -270,6 +269,16 @@ queued ──> running ──> succeeded
 | `GET /api/v1/jobs/{id}/events` | SSE 진행 구독 | `200 OK`, `404` |
 | `GET /api/v1/jobs/{id}/result?format=json\|text` | 완료 보고서 다운로드 | `200 OK`, `404`, `409` |
 | `POST /api/v1/jobs/{id}/cancel` | 작업 취소 | `200 OK`, `404`, `409` |
+
+`/api/v1`은 성공 작업의 기존 `ScanResult` projection을 유지합니다. 다음 additive v2 read API는
+manifest와 독립 artifact를 제공하며 실패·취소 작업도 이미 완료되거나 부분 생성된 artifact를 읽을 수 있습니다.
+
+| 메서드/경로 | 용도 | 주요 응답 |
+| --- | --- | --- |
+| `GET /api/v2/jobs/{id}` | capability manifest/status | `200 OK`, `404`, `409` |
+| `GET /api/v2/jobs/{id}/result` | 전체 `RunRecord` | `200 OK`, `404`, `409` |
+| `GET /api/v2/jobs/{id}/artifacts` | artifact bundle | `200 OK`, `404`, `409` |
+| `GET /api/v2/jobs/{id}/artifacts/{kind}` | 개별 partial/complete artifact | `200 OK`, `404`, `409` |
 
 생성 요청은 JSON만 받습니다.
 
@@ -363,18 +372,18 @@ REVERT   : mode 해석과 deprecation을 제거하고 이전 `Options` 및 `buil
 
 ### 변경 2: active 모드의 근거 기반 API 탐색과 URL 점검 추가
 
-> 이 초기 명시 URL 전용 계약은 현재의 근거 기반 자동 탐색 계약으로 확장되어 구현되었습니다.
+> 이 초기 계약은 endpoint 무검증 inventory와 명시 URL 전용 assessment 계약으로 대체되었습니다.
 
 ```text
-WHAT     : active에서 승인된 origin의 HTML·JavaScript·OpenAPI JSON 근거를 제한적으로 수집하고, 관찰된 구체적 GET URL만 별도 `APIScanner`를 통해 nuclei에 전달한다. 명시 URL은 선택적 우선 시드다.
+WHAT     : active에서 승인된 origin의 HTML·JavaScript·OpenAPI JSON 근거를 제한적으로 수집하되 endpoint를 확인 요청하거나 scanner로 승격하지 않는다. 명시 URL만 별도 승인 subject로 assessment에 전달한다.
 BEFORE   : API URL/경로 전용 입력과 자동 근거 수집이 없으며 도메인/발견 자산 중심 흐름만 존재했다.
-AFTER    : 예: active 대상의 HTML이 JavaScript와 OpenAPI 문서를 노출하면 bounded collector가 후보·문서·근거를 `ScanResult.api`에 기록한다. 404/410, template, 비 GET 후보는 nuclei에 전달하지 않는다.
+AFTER    : 예: active 대상의 HTML이 JavaScript와 OpenAPI 문서를 노출하면 bounded collector가 candidate/documented endpoint와 미해결 표현식을 artifact에 기록하지만 해당 endpoint에는 요청하지 않는다. 명시 `api_urls`만 사전 GET 없이 nuclei에 전달한다.
 WHY      : 고정 API 경로명이나 무제한 wordlist 대신 대상이 실제로 노출한 근거만으로 API 인벤토리를 만들기 위해 필요하다.
 SCOPE    : CLI/웹 입력 검증, `ScanResult`, formatter, 작업 복사, 웹 결과, `ScanPlanBuilder`, collector, `APIScanner`, runner 결과 취합과 안전성 테스트가 영향을 받는다.
-COMPAT   : CLI 입력은 호환되지만 active의 요청량·시간·결과가 증가하고 JSON 결과에 additive `api` 필드가 생긴다. 엄격한 unknown-field 소비자는 새 필드를 허용해야 한다.
-MIGRATION: 기존 호출자는 변경이 없다. 선택 시드는 대상 또는 서브도메인의 절대 HTTP(S) URL로 계속 지정할 수 있으며, 결과 소비자는 `api.performed`를 확인한다.
+COMPAT   : v1 성공 JSON의 기존 필드는 유지한다. 이전 자동 endpoint 확인과 nuclei 승격으로 발견되던 항목은 사라질 수 있고 active HTTP 요청량은 감소한다. v2는 additive 계약이다.
+MIGRATION: 자동 발견 경로를 실제 평가해야 하는 호출자는 권한을 확인한 뒤 해당 절대 URL을 `api_urls`로 명시한다. v1 소비자는 변경이 없고 artifact 상태가 필요한 소비자는 v2를 사용한다.
 ALTERNATIVES : 고정 경로 wordlist, 외부 crawler, OpenAPI 전용 탐색을 비교했다. 실제 노출 근거가 없는 요청을 늘리거나 별도 실행 정책을 만들지 않도록 bounded in-process collector를 선택했다.
-REVERT   : collector와 `ScanResult.api`, 웹/formatter 표시, 자동 발견 URL의 nuclei 전달을 제거하고 명시 URL 전용 경계로 되돌린다.
+REVERT   : collector와 interface artifact, `ScanResult.api` projection 및 웹/formatter 표시를 제거하고 명시 URL assessment만 유지한다.
 ```
 
 ### 변경 3: 공개 exploit 실행 경로 제거

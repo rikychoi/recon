@@ -1,10 +1,10 @@
 # recon
 
-`recon`은 도메인 또는 IP 하나를 입력받아 관련 DNS 레코드, 메일 서버, 서브도메인, TLS SAN, dangling CNAME을 찾는 Go 도구입니다.
+`recon`은 도메인 또는 IP 하나를 입력받아 관련 DNS 레코드, 메일 서버, 서브도메인과 TLS SAN을 찾는 Go 도구입니다.
 
 active 모드에서는 `nmap -sV`로 열린 포트와 서비스 버전을 식별하고, 노출된 HTML·정적 JavaScript·Swagger 2·OpenAPI 3 JSON에서 API 엔드포인트를 수집합니다. 이어 nuclei와 Metasploit `search`·`check`로 취약점을 확인하고 EPSS·CISA KEV 정보를 더합니다.
 
-수집한 자산과 점검 결과는 하나의 text 또는 JSON 보고서로 합쳐 CLI나 로컬 웹 콘솔에서 확인할 수 있습니다.
+각 단계는 독립적으로 내보낼 수 있는 자산·서비스·인터페이스·취약점·우선순위 artifact를 만듭니다. 기존 text/JSON 보고서는 이 artifact를 v1 형식으로 투영하며, CLI `json-v2`와 웹 `/api/v2`는 실행 manifest와 부분 artifact를 그대로 제공합니다.
 
 소유하거나 명시적으로 점검 권한을 받은 대상에서만 사용하세요.
 
@@ -14,7 +14,7 @@ active 모드에서는 `nmap -sV`로 열린 포트와 서비스 버전을 식별
 | --- | --- |
 | 자산 | DNS 레코드, 메일 서버, 서브도메인, TLS SAN, dangling CNAME |
 | 포트·서비스 | 열린 포트, 프로토콜, 서비스, 제품과 버전 |
-| API | 발견 근거와 확인 상태가 포함된 API 문서·엔드포인트 |
+| API | 정적 발견 근거와 `candidate`/`documented` 상태가 포함된 API 문서·엔드포인트·미해결 표현식 |
 | 취약점 | nuclei와 Metasploit `check`로 확인한 항목 |
 | 우선순위·출력 | EPSS·CISA KEV 정보, text·JSON 보고서 |
 
@@ -32,7 +32,7 @@ flowchart LR
     CLI[CLI] --> V[입력 검증·모드 선택]
     WEB[웹 콘솔] --> Q[비동기 작업 큐] --> V
     V --> P[passive 자산 탐색]
-    V --> A[active 자산·취약점·API 점검]
+    V --> A[active 5단계 artifact 구성]
     P --> R[결과 취합·정렬]
     A --> R
     R --> O[text / JSON]
@@ -40,7 +40,10 @@ flowchart LR
 
 ## 구현 포인트
 
-- API 엔드포인트를 `candidate`·`documented`·`observed`로 구분하고, 실제 응답을 확인한 구체적인 GET URL만 nuclei 입력으로 전달합니다.
+- API 인벤토리는 `candidate`·`documented` 정적 근거만 기록하며 발견한 엔드포인트 경로를 확인하기 위한 요청을 보내지 않습니다.
+- 이 무요청 불변식을 위해 일반 HTML anchor는 재귀 탐색하지 않고 origin 루트, 연결된 script와 명시적 API 문서만 수집합니다.
+- 검증된 명시적 `-api-url`만 별도 승인 URL subject로 nuclei에 직접 전달합니다. 발견된 API 엔드포인트는 nuclei 입력으로 승격하지 않습니다.
+- 단계는 `asset → service → interface → assessment → enrichment` 순으로 구성하지만 interface artifact와 assessment 사이에는 데이터 의존성이 없습니다.
 - 웹 작업은 크기가 제한된 메모리 큐에서 비동기로 처리하며 취소를 지원합니다.
 - 진행 상황은 SSE로 전송합니다. 서버는 `Last-Event-ID` 기반 재연결 복구를 제공하고, 웹 화면은 연결 오류 시 상태 조회로 전환합니다.
 - `nmap`, nuclei, `msfconsole` 프로세스는 요청 컨텍스트와 제한 시간을 따릅니다.
@@ -80,6 +83,9 @@ go run ./cmd/recon -domain example.com -mode active -allow-public
 
 # JSON 파일 출력
 go run ./cmd/recon -domain 127.0.0.1 -format json -output report.json
+
+# 실행 manifest와 독립 artifact 출력
+go run ./cmd/recon -domain 127.0.0.1 -format json-v2 -output run-v2.json
 ```
 
 웹 콘솔도 저장소 루트에서 시작합니다.

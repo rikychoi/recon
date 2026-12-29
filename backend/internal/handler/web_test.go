@@ -20,10 +20,19 @@ type webTestRunner struct{}
 func (webTestRunner) Validate(context.Context, service.ScanRequest) error { return nil }
 func (webTestRunner) Run(_ context.Context, req service.ScanRequest, sink service.ProgressSink) (service.ScanOutcome, error) {
 	sink.Publish(service.ProgressEvent{Phase: "complete", Message: "done"})
-	return service.ScanOutcome{Result: model.ScanResult{Target: req.Target, StartedAt: time.Now(), FinishedAt: time.Now()}}, nil
+	record := model.RunRecord{SchemaVersion: "2.0", ID: "run", Request: model.RunRequestSummary{Target: req.Target, Profile: string(req.Mode)}, Manifest: []model.CapabilityExecution{{Capability: model.CapabilityAssets, Status: model.CapabilityComplete}}, Artifacts: model.ArtifactBundle{Assets: &model.AssetArtifact{Meta: model.ArtifactMeta{ID: "a", Kind: "asset_artifact", SchemaVersion: "2.0", Producer: model.CapabilityAssets, Status: model.ArtifactComplete}, Root: req.Target, Assets: model.Asset{Domain: req.Target}}}}
+	return service.ScanOutcome{Result: model.ScanResult{Target: req.Target, StartedAt: time.Now(), FinishedAt: time.Now()}, Record: &record}, nil
 }
 
 type webValidationRunner struct{}
+
+type webPartialRunner struct{}
+
+func (webPartialRunner) Validate(context.Context, service.ScanRequest) error { return nil }
+func (webPartialRunner) Run(context.Context, service.ScanRequest, service.ProgressSink) (service.ScanOutcome, error) {
+	record := model.RunRecord{SchemaVersion: "2.0", ID: "partial", Manifest: []model.CapabilityExecution{{Capability: model.CapabilityAssets, Status: model.CapabilityCanceled}}, Artifacts: model.ArtifactBundle{Assets: &model.AssetArtifact{Meta: model.ArtifactMeta{ID: "a", Kind: "asset_artifact", SchemaVersion: "2.0", Producer: model.CapabilityAssets, Status: model.ArtifactCanceled}, Root: "127.0.0.1"}}}
+	return service.ScanOutcome{Record: &record}, context.DeadlineExceeded
+}
 
 func (webValidationRunner) Validate(context.Context, service.ScanRequest) error {
 	return &service.ValidationError{Field: "target", Message: "가짜 target 오류"}
@@ -150,6 +159,73 @@ func TestWebCreateAndResult(t *testing.T) {
 	h.ServeHTTP(w, request(http.MethodGet, "http://127.0.0.1:8080/api/v1/jobs/"+created.ID+"/result?format=text", ""))
 	if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/plain") || !strings.Contains(w.Header().Get("Content-Disposition"), ".txt") {
 		t.Fatalf("text result status=%d headers=%v", w.Code, w.Header())
+	}
+}
+
+func TestWebV2StatusArtifactAndResult(t *testing.T) {
+	h, manager := newWebTestHandler(t)
+	defer manager.Close()
+	job, err := manager.Submit(service.ScanRequest{Target: "127.0.0.1", Mode: service.ScanModePassive})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		job, _ = manager.Get(job.ID)
+		if job.Terminal() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("job timeout")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for _, path := range []string{"/api/v2/jobs/" + job.ID, "/api/v2/jobs/" + job.ID + "/result", "/api/v2/jobs/" + job.ID + "/artifacts", "/api/v2/jobs/" + job.ID + "/artifacts/assets"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, request(http.MethodGet, "http://127.0.0.1:8080"+path, ""))
+		if w.Code != http.StatusOK || !json.Valid(w.Body.Bytes()) {
+			t.Fatalf("%s status/body = %d/%q", path, w.Code, w.Body.String())
+		}
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, request(http.MethodGet, "http://127.0.0.1:8080/api/v2/jobs/"+job.ID+"/artifacts/services", ""))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("missing artifact status = %d", w.Code)
+	}
+}
+
+func TestWebV2ExposesFailedPartialWhileV1RemainsUnavailable(t *testing.T) {
+	h, manager := newWebTestHandlerWithRunner(t, webPartialRunner{}, service.WithJobRetention(time.Hour, time.Hour))
+	defer manager.Close()
+	job, err := manager.Submit(service.ScanRequest{Target: "127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		job, _ = manager.Get(job.ID)
+		if job.Terminal() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("job timeout")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if job.State != service.JobFailed || job.Result != nil || job.Run == nil {
+		t.Fatalf("job = %#v", job)
+	}
+	for _, path := range []string{"/api/v2/jobs/" + job.ID + "/result", "/api/v2/jobs/" + job.ID + "/artifacts/assets"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, request(http.MethodGet, "http://127.0.0.1:8080"+path, ""))
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s status = %d body=%s", path, w.Code, w.Body.String())
+		}
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, request(http.MethodGet, "http://127.0.0.1:8080/api/v1/jobs/"+job.ID+"/result", ""))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("v1 partial status = %d", w.Code)
 	}
 }
 
@@ -550,7 +626,7 @@ func TestAPIInventoryRenderingUsesTextContentAndCSP(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(script)
-	if !strings.Contains(text, "li.textContent") || strings.Contains(text, "innerHTML") {
+	if !strings.Contains(text, "li.textContent") || !strings.Contains(text, "run.manifest") || strings.Contains(text, "innerHTML") {
 		t.Fatalf("API inventory rendering is not text-only: %q", text)
 	}
 	css, err := webAssets.ReadFile("static/style.css")
