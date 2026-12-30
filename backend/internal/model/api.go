@@ -1,6 +1,6 @@
 package model
 
-// APIInventory는 능동 웹 탐색에서 수집한 API 문서와 엔드포인트 목록이다.
+// APIInventory는 웹 문서에서 수집한 API 문서와 엔드포인트 목록이다.
 type APIInventory struct {
 	Performed bool          `json:"performed"`
 	Endpoints []APIEndpoint `json:"endpoints"`

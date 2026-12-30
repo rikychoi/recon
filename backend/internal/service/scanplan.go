@@ -37,7 +37,7 @@ func (p *ScanPlan) Close() {
 	})
 }
 
-// DefaultScanPlanBuilder는 고정 passive/active 정책으로 계획을 만든다.
+// DefaultScanPlanBuilder는 고정 passive/api/active 정책으로 계획을 만든다.
 type DefaultScanPlanBuilder struct {
 	toolPath   func(string) string
 	newSession func(string) planMSFSession
@@ -68,6 +68,9 @@ func MissingActiveTools() []string {
 
 // Build는 요청 모드에 맞는 스캐너만 조립한다.
 func (b *DefaultScanPlanBuilder) Build(ctx context.Context, req ScanRequest, progress io.Writer) (*ScanPlan, error) {
+	if req.Mode == ScanModeAPI {
+		return &ScanPlan{Interfaces: NewAPICollector()}, nil
+	}
 	if req.Mode == ScanModeActive {
 		var missing []string
 		for _, tool := range []string{"nmap", "nuclei", "msfconsole"} {
@@ -124,9 +127,13 @@ func (b *DefaultScanPlanBuilder) Build(ctx context.Context, req ScanRequest, pro
 	plan.Assets = &assetCapability{dns: orch.dns, subs: orch.subs, now: time.Now}
 	if req.Mode == ScanModeActive {
 		plan.Services = &serviceCapability{port: orch.port, resolver: orch.resolver, allowPublic: req.AllowPublic, now: time.Now}
-		plan.Interfaces = plan.Discovery.(*APICollector)
 		plan.Assessment = &assessmentCapability{vulnerability: orch.vuln, api: plan.API, takeover: takeover, now: time.Now}
 		plan.Enrichment = &enrichmentCapability{enricher: plan.Enricher, now: time.Now}
+	}
+	if req.Mode == ScanModeActive {
+		plan.Interfaces = plan.Discovery.(*APICollector)
+	} else {
+		plan.Interfaces = NewAPICollector()
 	}
 	return plan, nil
 }

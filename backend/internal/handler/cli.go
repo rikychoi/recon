@@ -21,6 +21,7 @@ type Options struct {
 	Domain      string
 	Mode        service.ScanMode
 	APIURLs     []string
+	OriginURL   string
 	Format      string
 	Timeout     time.Duration
 	AllowPublic bool
@@ -66,10 +67,11 @@ func runCLI(args []string, in io.Reader, stdout, stderr io.Writer) int {
 	var mode string
 	var apiURLs stringListFlag
 	fs.StringVar(&opts.Domain, "domain", "", "점검 대상 호스트명 또는 IP (필수)")
-	fs.StringVar(&mode, "mode", string(service.ScanModePassive), "스캔 모드 (passive|active)")
+	fs.StringVar(&mode, "mode", string(service.ScanModePassive), "스캔 모드 (passive|api|active)")
 	fs.Var(&apiURLs, "api-url", "active 모드에서 점검할 명시적 HTTP(S) URL (반복 가능)")
+	fs.StringVar(&opts.OriginURL, "origin", "", "API 문서를 수집할 HTTP(S) 루트 URL")
 	fs.StringVar(&opts.Format, "format", "text", "출력 형식 (text|json|json-v2)")
-	fs.DurationVar(&opts.Timeout, "timeout", 0, "전체 점검 제한 시간 (기본 passive=5m, active=15m)")
+	fs.DurationVar(&opts.Timeout, "timeout", 0, "전체 점검 제한 시간 (기본 passive/api=5m, active=15m)")
 	fs.BoolVar(&opts.AllowPublic, "allow-public", false, "공인 IP 대상 점검 허용")
 	fs.StringVar(&opts.Output, "output", "", "결과 파일 경로 (비면 stdout)")
 
@@ -150,7 +152,7 @@ func runCLI(args []string, in io.Reader, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
-	req := service.ScanRequest{Target: opts.Domain, Mode: opts.Mode, APIURLs: opts.APIURLs, AllowPublic: opts.AllowPublic, Timeout: opts.Timeout}
+	req := service.ScanRequest{Target: opts.Domain, Mode: opts.Mode, APIURLs: opts.APIURLs, OriginURL: opts.OriginURL, AllowPublic: opts.AllowPublic, Timeout: opts.Timeout}
 	runner := service.NewScanRunner(nil)
 	if err := runner.Validate(context.Background(), req); err != nil {
 		fmt.Fprintln(stderr, "오류:", err)
@@ -191,6 +193,8 @@ func runCLI(args []string, in io.Reader, stdout, stderr io.Writer) int {
 		encoder := json.NewEncoder(out)
 		encoder.SetIndent("", "  ")
 		err = encoder.Encode(outcome.Record)
+	} else if opts.Mode == service.ScanModeAPI && opts.Format == "text" {
+		err = writeAPIEndpointList(out, outcome.Result.API.Endpoints)
 	} else {
 		err = formatter.Format(out, outcome.Result)
 	}
@@ -202,6 +206,15 @@ func runCLI(args []string, in io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "[*] 보고서 저장 완료: %s\n", opts.Output)
 	}
 	return 0
+}
+
+func writeAPIEndpointList(out io.Writer, endpoints []model.APIEndpoint) error {
+	for _, endpoint := range endpoints {
+		if _, err := fmt.Fprintf(out, "%s %s\n", endpoint.Method, endpoint.URL); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func ensureActiveTools(ctx context.Context, in io.Reader, out io.Writer) error {

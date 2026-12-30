@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"reflect"
@@ -100,7 +101,17 @@ type fakePlanBuilder struct {
 }
 
 func (b fakePlanBuilder) Build(context.Context, ScanRequest, io.Writer) (*ScanPlan, error) {
-	return &ScanPlan{Orchestrator: NewOrchestrator(nil, nil, nil), API: b.api, closeFn: func() { *b.closeCount++ }}, nil
+	return &ScanPlan{Orchestrator: NewOrchestrator(nil, nil, nil), Interfaces: emptyInterfaceCapability{}, API: b.api, closeFn: func() { *b.closeCount++ }}, nil
+}
+
+type emptyInterfaceCapability struct{}
+
+func (emptyInterfaceCapability) DiscoverInterface(_ context.Context, input InterfaceDiscoveryInput, _ CapabilityReporter) (model.InterfaceArtifact, error) {
+	meta := completedMeta(model.CapabilityInterfaces, "interface_artifact", "i-empty")
+	if input.AssetSource != nil {
+		meta.Inputs = []model.ArtifactRef{input.AssetSource.Meta.Ref()}
+	}
+	return model.InterfaceArtifact{Meta: meta, Origins: input.Origins}, nil
 }
 
 type failingAPIScanner struct{}
@@ -163,8 +174,8 @@ func TestScanRunnerClosesPlanOnce(t *testing.T) {
 	if outcome.Result.Target != "127.0.0.1" {
 		t.Fatalf("target = %q", outcome.Result.Target)
 	}
-	if outcome.Result.API.Performed {
-		t.Fatal("passive 실행이 API 탐색을 수행한 것으로 표시되었다")
+	if !outcome.Result.API.Performed {
+		t.Fatal("passive 실행이 API 탐색을 수행하지 않은 것으로 표시되었다")
 	}
 	if closed != 1 {
 		t.Fatalf("Close 호출 = %d, want 1", closed)
@@ -179,6 +190,56 @@ func TestNormalizeTarget(t *testing.T) {
 	}
 	if got, err := normalizeTarget("Example.COM."); err != nil || got != "example.com" {
 		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+func TestValidateOriginURLAndModes(t *testing.T) {
+	runner := NewScanRunner(nil)
+	runner.resolver = staticHostResolver{"api.example.com": {"127.0.0.1"}, "example.com": {"8.8.8.8"}}
+	for _, mode := range []ScanMode{ScanModePassive, ScanModeAPI, ScanModeActive} {
+		req := ScanRequest{Target: "example.com", Mode: mode, OriginURL: "https://api.example.com:8443/", Timeout: time.Second}
+		if err := runner.Validate(context.Background(), req); err != nil {
+			t.Fatalf("mode %s: %v", mode, err)
+		}
+		if mode != ScanModeActive {
+			req.APIURLs = []string{"https://api.example.com/v1"}
+			if err := runner.Validate(context.Background(), req); err == nil {
+				t.Fatalf("%s accepted active assessment URL", mode)
+			}
+		}
+	}
+	for _, raw := range []string{"http://api.example.com/v1", "ftp://api.example.com/", "http://api.example.com/?q=1", "http://api.example.com/?", "http://api.example.com/#", "http://user@api.example.com/", "http://evil-example.com/", "http://api.example.com:0/", "http://api.example.com:65536/"} {
+		req := ScanRequest{Target: "example.com", Mode: ScanModeAPI, OriginURL: raw, Timeout: time.Second}
+		if err := runner.Validate(context.Background(), req); err == nil {
+			t.Fatalf("accepted invalid origin %q", raw)
+		}
+	}
+	if err := runner.Validate(context.Background(), ScanRequest{Target: "example.com", Mode: ScanModeAPI, OriginURL: "http://example.com/", Timeout: time.Second}); err == nil {
+		t.Fatal("public origin accepted without allow_public")
+	}
+	got, err := validateOriginURL(context.Background(), ScanRequest{Target: "example.com", OriginURL: "https://api.example.com:8443"}, runner.resolver)
+	if err != nil || got != "https://api.example.com:8443/" {
+		t.Fatalf("origin = %q, %v", got, err)
+	}
+}
+
+func TestDiscoveryOriginsScopeOrderAndCap(t *testing.T) {
+	asset := &model.AssetArtifact{Assets: model.Asset{Subdomains: []model.Subdomain{{Name: "z.example.com"}, {Name: "a.example.com"}, {Name: "evil-example.com"}}}}
+	got := webOriginsForDiscovery("example.com", "", asset)
+	want := model.WebOriginSet{{URL: "http://example.com/", Source: "root"}, {URL: "https://example.com/", Source: "root"}, {URL: "http://a.example.com/", Source: "subdomain"}, {URL: "https://a.example.com/", Source: "subdomain"}, {URL: "http://z.example.com/", Source: "subdomain"}, {URL: "https://z.example.com/", Source: "subdomain"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("origins = %#v", got)
+	}
+	got = webOriginsForDiscovery("example.com", "https://a.example.com:8443/", asset)
+	if len(got) != 1 || got[0].URL != "https://a.example.com:8443/" {
+		t.Fatalf("explicit origin = %#v", got)
+	}
+	asset.Assets.Subdomains = nil
+	for i := 0; i < 100; i++ {
+		asset.Assets.Subdomains = append(asset.Assets.Subdomains, model.Subdomain{Name: fmt.Sprintf("s%03d.example.com", i)})
+	}
+	if got := webOriginsForDiscovery("example.com", "", asset); len(got) != maxAPIOrigins || got[len(got)-1].URL != "https://s030.example.com/" {
+		t.Fatalf("capped origins = %#v", got)
 	}
 }
 
@@ -232,6 +293,27 @@ func TestScanPlanModes(t *testing.T) {
 	active.Close()
 	if session.closed != 1 {
 		t.Fatalf("session Close = %d, want 1", session.closed)
+	}
+}
+
+func TestAPIAndPassivePlansDoNotInspectActiveTools(t *testing.T) {
+	builder := NewScanPlanBuilder()
+	calls := 0
+	builder.toolPath = func(string) string { calls++; return "" }
+	for _, mode := range []ScanMode{ScanModeAPI, ScanModePassive} {
+		plan, err := builder.Build(context.Background(), ScanRequest{Mode: mode}, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plan.Interfaces == nil || plan.Services != nil || plan.Assessment != nil || plan.Enrichment != nil || plan.API != nil {
+			t.Fatalf("%s plan = %#v", mode, plan)
+		}
+		if mode == ScanModeAPI && plan.Assets != nil || mode == ScanModePassive && plan.Assets == nil {
+			t.Fatalf("%s assets = %#v", mode, plan.Assets)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("active tool lookups = %d", calls)
 	}
 }
 

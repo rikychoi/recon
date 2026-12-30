@@ -37,6 +37,7 @@ type recordingAPIDialer struct {
 	paths        []string
 	responses    map[string]string
 	contentTypes map[string]string
+	redirects    map[string]string
 }
 
 func (d *recordingAPIDialer) DialContext(context.Context, string, string) (net.Conn, error) {
@@ -50,6 +51,10 @@ func (d *recordingAPIDialer) DialContext(context.Context, string, string) (net.C
 		d.mu.Lock()
 		d.paths = append(d.paths, request.URL.Path)
 		d.mu.Unlock()
+		if location, ok := d.redirects[request.URL.Path]; ok {
+			fmt.Fprintf(server, "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", location)
+			return
+		}
 		body, contentType, status := "missing", "text/plain", http.StatusNotFound
 		if d.responses != nil {
 			if configured, ok := d.responses[request.URL.Path]; ok {
@@ -98,6 +103,56 @@ func (r *sequenceAPIResolver) LookupHost(context.Context, string) ([]string, err
 		index = len(r.answers) - 1
 	}
 	return append([]string(nil), r.answers[index]...), nil
+}
+
+func TestDiscoverInterfaceExplicitOriginNeverRequestsEndpoint(t *testing.T) {
+	dialer := &recordingAPIDialer{}
+	collector := NewAPICollector()
+	collector.dialer = dialer
+	collector.resolver = staticHostResolver{"127.0.0.1": {"127.0.0.1"}}
+	artifact, err := collector.DiscoverInterface(context.Background(), InterfaceDiscoveryInput{Origins: model.WebOriginSet{{URL: "http://127.0.0.1:8081/", Source: "origin", Explicit: true}}, Scope: ScopeDecision{Root: "127.0.0.1"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if artifact.Meta.Status != model.ArtifactComplete || len(artifact.Origins) != 1 || len(artifact.Endpoints) == 0 || len(artifact.Meta.Inputs) != 0 {
+		t.Fatalf("artifact = %#v", artifact)
+	}
+	if !dialer.requested("/") || !dialer.requested("/app.js") || !dialer.requested("/openapi.json") {
+		t.Fatalf("missing document requests: %#v", dialer.paths)
+	}
+	for _, path := range []string{"/v1/users", "/v1/change"} {
+		if dialer.requested(path) {
+			t.Fatalf("endpoint requested: %s", path)
+		}
+	}
+}
+
+func TestDiscoverInterfaceRedirectMayOverlapDiscoveredEndpoint(t *testing.T) {
+	dialer := &recordingAPIDialer{
+		redirects:    map[string]string{"/": "/v1/spec"},
+		responses:    map[string]string{"/v1/spec": `<html><script>fetch('/v1/spec')</script></html>`},
+		contentTypes: map[string]string{"/v1/spec": "text/html"},
+	}
+	collector := NewAPICollector()
+	collector.dialer = dialer
+	collector.resolver = staticHostResolver{"127.0.0.1": {"127.0.0.1"}}
+	artifact, err := collector.DiscoverInterface(context.Background(), InterfaceDiscoveryInput{Origins: model.WebOriginSet{{URL: "http://127.0.0.1:8081/", Source: "origin", Explicit: true}}, Scope: ScopeDecision{Root: "127.0.0.1"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(artifact.Endpoints) != 1 || artifact.Endpoints[0].URL != "http://127.0.0.1:8081/v1/spec" || artifact.Endpoints[0].Method != http.MethodGet {
+		t.Fatalf("endpoints = %#v", artifact.Endpoints)
+	}
+	dialer.mu.Lock()
+	paths := append([]string(nil), dialer.paths...)
+	dialer.mu.Unlock()
+	counts := make(map[string]int)
+	for _, path := range paths {
+		counts[path]++
+	}
+	if counts["/"] != 1 || counts["/v1/spec"] != 1 {
+		t.Fatalf("unexpected root/redirect requests: %#v", paths)
+	}
 }
 
 func TestParseHTMLAPIFirstSameOriginBaseAndEvidence(t *testing.T) {

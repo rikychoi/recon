@@ -141,6 +141,26 @@ func (c seedOnlyInterfaceCapability) DiscoverInterface(_ context.Context, input 
 	return model.InterfaceArtifact{Meta: completedMeta(model.CapabilityInterfaces, "interface_artifact", "i-seed"), Origins: append(model.WebOriginSet(nil), input.Origins...)}, nil
 }
 
+type passiveInterfaceCapability struct{ order *[]string }
+
+func (c passiveInterfaceCapability) DiscoverInterface(_ context.Context, input InterfaceDiscoveryInput, _ CapabilityReporter) (model.InterfaceArtifact, error) {
+	*c.order = append(*c.order, "interfaces")
+	if input.Source != nil || input.AssetSource == nil || len(input.Origins) != 2 {
+		return model.InterfaceArtifact{}, errors.New("asset input missing")
+	}
+	meta := completedMeta(model.CapabilityInterfaces, "interface_artifact", "i-passive")
+	meta.Inputs = []model.ArtifactRef{input.AssetSource.Meta.Ref()}
+	return model.InterfaceArtifact{Meta: meta, Origins: append(model.WebOriginSet(nil), input.Origins...)}, nil
+}
+
+type canceledInterfaceCapability struct{}
+
+func (canceledInterfaceCapability) DiscoverInterface(_ context.Context, input InterfaceDiscoveryInput, _ CapabilityReporter) (model.InterfaceArtifact, error) {
+	meta := completedMeta(model.CapabilityInterfaces, "interface_artifact", "i-canceled")
+	meta.Status = model.ArtifactCanceled
+	return model.InterfaceArtifact{Meta: meta, Origins: input.Origins, Endpoints: []model.APIEndpoint{{Method: "GET", URL: "http://127.0.0.1/v1"}}}, context.Canceled
+}
+
 type seedOnlyAssessmentCapability struct{ order, urls *[]string }
 
 func (c seedOnlyAssessmentCapability) Assess(_ context.Context, input AssessmentInput, _ CapabilityReporter) (model.FindingArtifact, error) {
@@ -188,19 +208,59 @@ func TestTypedRunnerProfilesOrderBarrierAndIndependentAssessmentInput(t *testing
 	}
 
 	order = nil
-	passivePlan := &ScanPlan{Assets: orderAssetCapability{order: &order}}
+	passivePlan := &ScanPlan{Assets: orderAssetCapability{order: &order}, Interfaces: passiveInterfaceCapability{order: &order}}
 	passive := NewScanRunner(capabilityPlanBuilder{plan: passivePlan})
 	passiveOutcome, err := passive.Run(context.Background(), ScanRequest{Target: "127.0.0.1", Mode: ScanModePassive, Timeout: time.Second}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(order, []string{"assets"}) {
+	if !reflect.DeepEqual(order, []string{"assets", "interfaces"}) {
 		t.Fatalf("passive order = %#v", order)
 	}
 	for _, execution := range passiveOutcome.Record.Manifest[1:] {
-		if execution.Status != model.CapabilityNotRequested {
+		want := model.CapabilityNotRequested
+		if execution.Capability == model.CapabilityInterfaces {
+			want = model.CapabilityComplete
+		}
+		if execution.Status != want {
 			t.Fatalf("passive manifest = %#v", passiveOutcome.Record.Manifest)
 		}
+	}
+}
+
+func TestAPIModeRunsOnlyInterfaceCapability(t *testing.T) {
+	plan := &ScanPlan{Interfaces: emptyInterfaceCapability{}}
+	runner := NewScanRunner(capabilityPlanBuilder{plan: plan})
+	runner.resolver = staticHostResolver{"127.0.0.1": {"127.0.0.1"}}
+	outcome, err := runner.Run(context.Background(), ScanRequest{Target: "127.0.0.1", Mode: ScanModeAPI, OriginURL: "http://127.0.0.1:8081", Timeout: time.Second}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.Record.Artifacts.Assets != nil || outcome.Record.Artifacts.Services != nil || outcome.Record.Artifacts.Findings != nil || outcome.Record.Artifacts.Enrichment != nil || outcome.Record.Artifacts.Interfaces == nil {
+		t.Fatalf("artifacts = %#v", outcome.Record.Artifacts)
+	}
+	for _, execution := range outcome.Record.Manifest {
+		want := model.CapabilityNotRequested
+		if execution.Capability == model.CapabilityInterfaces {
+			want = model.CapabilityComplete
+		}
+		if execution.Status != want {
+			t.Fatalf("manifest = %#v", outcome.Record.Manifest)
+		}
+	}
+	if !outcome.Result.API.Performed || outcome.Result.Asset.Domain != "" || len(outcome.Record.Artifacts.Interfaces.Meta.Inputs) != 0 || outcome.Record.Request.OriginURL != "http://127.0.0.1:8081/" || len(outcome.Record.Artifacts.Interfaces.Origins) != 1 {
+		t.Fatalf("API-only projection = %#v", outcome)
+	}
+}
+
+func TestAPIModeCancellationPreservesPartialInterfaceArtifact(t *testing.T) {
+	runner := NewScanRunner(capabilityPlanBuilder{plan: &ScanPlan{Interfaces: canceledInterfaceCapability{}}})
+	outcome, err := runner.Run(context.Background(), ScanRequest{Target: "127.0.0.1", Mode: ScanModeAPI, Timeout: time.Second}, nil)
+	if !errors.Is(err, context.Canceled) || outcome.Record == nil || outcome.Record.Artifacts.Interfaces == nil {
+		t.Fatalf("outcome/error = %#v / %v", outcome, err)
+	}
+	if outcome.Record.Manifest[2].Status != model.CapabilityCanceled || len(outcome.Record.Artifacts.Interfaces.Endpoints) != 1 || !outcome.Result.API.Performed {
+		t.Fatalf("partial result = %#v", outcome)
 	}
 }
 

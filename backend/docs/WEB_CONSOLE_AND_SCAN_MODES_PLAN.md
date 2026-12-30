@@ -5,6 +5,11 @@
 > 이 문서는 승인된 P1-P3 설계와 기능 변경의 구현 기록입니다. 현재 사용법은
 > `backend/README.md`를 기준으로 하며, P4 항목만 향후 별도 승인 대상입니다.
 
+현재 공개 모드는 `passive`(자산·API 문서), `api`(API 목록만), `active`(전체 점검)입니다.
+아래의 두 모드 설명은 당시 설계 기록입니다. 현재 `passive`와 `api`도 제한된 문서 GET을 수행하며,
+문서 수집용 `origin_url`/`-origin`을 지정하면 해당 루트 origin만 사용합니다. `api_urls`는
+계속 active 평가 subject 전용입니다. 현재 동작과 사용법은 `backend/README.md`를 참고하세요.
+
 ## 1. 구현 상태와 변경 동기
 
 P1-P3 구현 결과는 다음과 같습니다.
@@ -27,7 +32,7 @@ CLI와 웹 사이에서 달라질 수 있습니다. 따라서 먼저 `passive`/`
 - 사용자가 선택하는 스캔 기능을 `passive` 또는 `active` 두 모드로 제한합니다.
 - CLI와 웹 콘솔이 같은 `ScanRequest`, `ScanRunner`, `ScanPlanBuilder`를 사용합니다.
 - active 모드에서 노출된 HTML·JavaScript·OpenAPI JSON 근거로 API 인벤토리를 만들되 발견한
-  endpoint 경로는 요청하거나 nuclei로 승격하지 않습니다. 명시적으로 승인된 URL만 평가합니다.
+  후보의 확인 요청을 추가하거나 nuclei로 승격하지 않습니다. 명시적으로 승인된 URL만 평가합니다.
 - 웹 요청은 비동기 작업으로 실행하고 상태, 진행 상황, 취소, 결과 다운로드를 제공합니다.
 - 현재 `ScanResult`와 text/JSON 보고서 흐름을 가능한 한 유지합니다.
 - 기본 안전장치, 실행 상한, 취소 전파와 테스트 기준을 구현 전에 명시합니다.
@@ -178,7 +183,7 @@ handshake가 발생할 수 있으므로 **완전한 비접촉(contactless) 모�
 - API URL은 active 모드에서만 허용합니다. passive와 함께 입력하면 검증 오류로 거부합니다.
 - 승인 origin 루트 HTML, 그 문서의 `script src`, 명시적 spec 참조와 bounded spec fallback만 수집합니다. endpoint로 뒤늦게 판명될 수 있는 일반 anchor는 따라가지 않습니다.
 - Swagger 2와 OpenAPI 3.0/3.1 JSON을 해석하며 YAML은 unsupported로 기록합니다.
-- collector는 후보 endpoint에 확인 요청을 보내지 않습니다. 정적으로 알려진 모든 method를 보존하고 미해결 template/dynamic 표현식은 bounded/redacted evidence로 기록합니다.
+- collector는 후보 endpoint 확인만을 위한 추가 요청을 보내지 않습니다. 문서 수집이나 같은 origin의 제한된 리다이렉트가 후보 URL과 겹칠 수 있습니다. 정적으로 알려진 모든 method를 보존하고 미해결 template/dynamic 표현식은 bounded/redacted evidence로 기록합니다.
 - 발견 endpoint는 nuclei로 넘기지 않습니다. 명시 URL만 discovery preflight 없이 별도 assessment 입력이 됩니다.
 - URL의 호스트는 대상과 같거나 같은 대상의 서브도메인이어야 합니다.
 - userinfo(`user:pass@host`)와 fragment(`#...`)가 있는 URL은 거부합니다.
@@ -375,9 +380,9 @@ REVERT   : mode 해석과 deprecation을 제거하고 이전 `Options` 및 `buil
 > 이 초기 계약은 endpoint 무검증 inventory와 명시 URL 전용 assessment 계약으로 대체되었습니다.
 
 ```text
-WHAT     : active에서 승인된 origin의 HTML·JavaScript·OpenAPI JSON 근거를 제한적으로 수집하되 endpoint를 확인 요청하거나 scanner로 승격하지 않는다. 명시 URL만 별도 승인 subject로 assessment에 전달한다.
+WHAT     : active에서 승인된 origin의 HTML·JavaScript·OpenAPI JSON 근거를 제한적으로 수집하되 발견한 endpoint 후보의 확인 요청을 추가하거나 scanner로 승격하지 않는다. 명시 URL만 별도 승인 subject로 assessment에 전달한다.
 BEFORE   : API URL/경로 전용 입력과 자동 근거 수집이 없으며 도메인/발견 자산 중심 흐름만 존재했다.
-AFTER    : 예: active 대상의 HTML이 JavaScript와 OpenAPI 문서를 노출하면 bounded collector가 candidate/documented endpoint와 미해결 표현식을 artifact에 기록하지만 해당 endpoint에는 요청하지 않는다. 명시 `api_urls`만 사전 GET 없이 nuclei에 전달한다.
+AFTER    : 예: active 대상의 HTML이 JavaScript와 OpenAPI 문서를 노출하면 bounded collector가 candidate/documented endpoint와 미해결 표현식을 artifact에 기록하고 후보 확인용 추가 요청은 보내지 않는다. 문서나 제한된 같은 origin 리다이렉트의 URL은 후보와 겹칠 수 있다. 명시 `api_urls`만 사전 GET 없이 nuclei에 전달한다.
 WHY      : 고정 API 경로명이나 무제한 wordlist 대신 대상이 실제로 노출한 근거만으로 API 인벤토리를 만들기 위해 필요하다.
 SCOPE    : CLI/웹 입력 검증, `ScanResult`, formatter, 작업 복사, 웹 결과, `ScanPlanBuilder`, collector, `APIScanner`, runner 결과 취합과 안전성 테스트가 영향을 받는다.
 COMPAT   : v1 성공 JSON의 기존 필드는 유지한다. 이전 자동 endpoint 확인과 nuclei 승격으로 발견되던 항목은 사라질 수 있고 active HTTP 요청량은 감소한다. v2는 additive 계약이다.

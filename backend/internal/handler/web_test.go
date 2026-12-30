@@ -237,6 +237,7 @@ func TestWebCreateTimeoutDefaultsAndBounds(t *testing.T) {
 	}{
 		{"passive 생략", `{"target":"127.0.0.1","mode":"passive"}`, 300 * time.Second},
 		{"passive null", `{"target":"127.0.0.1","mode":"passive","timeout_seconds":null}`, 300 * time.Second},
+		{"api 생략", `{"target":"127.0.0.1","mode":"api"}`, 300 * time.Second},
 		{"active 생략", `{"target":"127.0.0.1","mode":"active","confirm_active":true,"confirm_authorized":true}`, 900 * time.Second},
 		{"active null", `{"target":"127.0.0.1","mode":"active","confirm_active":true,"confirm_authorized":true,"timeout_seconds":null}`, 900 * time.Second},
 		{"최솟값", `{"target":"127.0.0.1","mode":"passive","timeout_seconds":1}`, time.Second},
@@ -580,6 +581,47 @@ func TestWebIndexHasTimeoutInputAndDefaults(t *testing.T) {
 		if !strings.Contains(page, required) {
 			t.Errorf("timeout UI 계약 누락: %q", required)
 		}
+	}
+}
+
+func TestWebAPIModeOriginAndNoActiveToolCheck(t *testing.T) {
+	runner := &webRecordingRunner{}
+	h, manager := newWebTestHandlerWithRunner(t, runner, service.WithJobRetention(time.Hour, time.Hour))
+	defer manager.Close()
+	h.missingActiveTools = func() []string { t.Fatal("active tool check in api mode"); return nil }
+	r := request(http.MethodPost, "http://127.0.0.1:8080/api/v1/jobs", `{"target":"127.0.0.1","mode":"api","origin_url":"http://127.0.0.1:8081/"}`)
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-Recon-CSRF-Token", h.token)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	got := runner.lastValidated(t)
+	if got.Mode != service.ScanModeAPI || got.OriginURL != "http://127.0.0.1:8081/" {
+		t.Fatalf("request = %#v", got)
+	}
+	page, err := webAssets.ReadFile("templates/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, required := range []string{`value="api"`, `name="origin_url"`, "API 목록만", "자산 + API 문서 수집", "취약점 점검 포함"} {
+		if !strings.Contains(string(page), required) {
+			t.Fatalf("missing UI label %q", required)
+		}
+	}
+}
+
+func TestWebRejectsInvalidOriginInOriginURLField(t *testing.T) {
+	h, manager := newWebTestHandlerWithRunner(t, service.NewScanRunner(nil), service.WithJobRetention(time.Hour, time.Hour))
+	defer manager.Close()
+	r := request(http.MethodPost, "http://127.0.0.1:8080/api/v1/jobs", `{"target":"127.0.0.1","mode":"api","origin_url":"http://127.0.0.1/v1"}`)
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-Recon-CSRF-Token", h.token)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), `"origin_url"`) {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 	}
 }
 

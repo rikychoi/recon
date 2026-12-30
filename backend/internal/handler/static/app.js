@@ -36,7 +36,7 @@
         }));
         if (endpoints) endpoints.replaceChildren(...(artifact.endpoints || []).map((item) => {
           const li = document.createElement('li');
-          li.textContent = `${item.method} ${item.url} — ${item.verification}/${item.confidence}`;
+          li.textContent = `${item.method} ${item.url}`;
           return li;
         }));
         if (unresolved) unresolved.replaceChildren(...(artifact.unresolved || []).map((item) => {
@@ -57,7 +57,7 @@
       event.preventDefault();
       const data = new FormData(form);
       const body = {
-        target: data.get('target'), mode: data.get('mode'),
+        target: data.get('target'), mode: data.get('mode'), origin_url: String(data.get('origin_url') || '').trim(),
         api_urls: String(data.get('api_urls') || '').split('\n').map((v) => v.trim()).filter(Boolean),
         allow_public: data.has('allow_public'), confirm_active: data.has('confirm_active'),
         confirm_authorized: data.has('confirm_authorized')
@@ -101,8 +101,7 @@
         }));
         endpoints.replaceChildren(...(job.api.endpoints || []).map((item) => {
           const li = document.createElement('li');
-          const evidence = (item.evidence || []).map((entry) => `${entry.kind} @ ${entry.document_url} [${entry.locator}]: ${entry.observed_value}`).join(', ');
-          li.textContent = `${item.method} ${item.url} — ${item.verification}/${item.confidence}${evidence ? ` — ${evidence}` : ''}`;
+          li.textContent = `${item.method} ${item.url}`;
           return li;
         }));
       }

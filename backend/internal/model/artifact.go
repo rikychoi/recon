@@ -170,6 +170,7 @@ type CapabilityExecution struct {
 type RunRequestSummary struct {
 	Target              string   `json:"target"`
 	Profile             string   `json:"profile"`
+	OriginURL           string   `json:"origin_url,omitempty"`
 	ApprovedURLSubjects []string `json:"approved_url_subjects,omitempty"`
 	AllowPublic         bool     `json:"allow_public"`
 }

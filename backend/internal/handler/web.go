@@ -208,6 +208,7 @@ type createJobRequest struct {
 	Target            string   `json:"target"`
 	Mode              string   `json:"mode"`
 	APIURLs           []string `json:"api_urls"`
+	OriginURL         string   `json:"origin_url"`
 	AllowPublic       bool     `json:"allow_public"`
 	ConfirmActive     bool     `json:"confirm_active"`
 	ConfirmAuthorized bool     `json:"confirm_authorized"`
@@ -262,7 +263,7 @@ func (h *WebHandler) createJob(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusUnprocessableEntity, "validation_failed", "확인 항목이 필요합니다", fields)
 		return
 	}
-	req := service.ScanRequest{Target: body.Target, Mode: mode, APIURLs: append([]string(nil), body.APIURLs...), AllowPublic: body.AllowPublic, Timeout: timeout}
+	req := service.ScanRequest{Target: body.Target, Mode: mode, APIURLs: append([]string(nil), body.APIURLs...), OriginURL: body.OriginURL, AllowPublic: body.AllowPublic, Timeout: timeout}
 	if err := h.manager.Validate(r.Context(), req); err != nil {
 		field := "request"
 		var validation *service.ValidationError

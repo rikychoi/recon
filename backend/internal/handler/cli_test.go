@@ -5,6 +5,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/rikychoi/recon/internal/model"
 )
 
 // TestPromptYesNo는 다양한 사용자 응답에 대한 예/아니오 판별을 검증한다.
@@ -37,6 +39,17 @@ func TestRunCLIMissingTarget(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "target") {
 		t.Fatalf("target 검증 오류가 출력되지 않았다: %q", stderr.String())
+	}
+}
+
+func TestWriteAPIEndpointList(t *testing.T) {
+	var output bytes.Buffer
+	endpoints := []model.APIEndpoint{{Method: "GET", URL: "http://127.0.0.1/v1"}, {Method: "POST", URL: "http://127.0.0.1/v2"}}
+	if err := writeAPIEndpointList(&output, endpoints); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := output.String(), "GET http://127.0.0.1/v1\nPOST http://127.0.0.1/v2\n"; got != want {
+		t.Fatalf("text output = %q", got)
 	}
 }
 

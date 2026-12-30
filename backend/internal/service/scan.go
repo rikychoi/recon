@@ -24,6 +24,7 @@ type ScanMode string
 
 const (
 	ScanModePassive ScanMode = "passive"
+	ScanModeAPI     ScanMode = "api"
 	ScanModeActive  ScanMode = "active"
 )
 
@@ -32,6 +33,7 @@ type ScanRequest struct {
 	Target      string        `json:"target"`
 	Mode        ScanMode      `json:"mode"`
 	APIURLs     []string      `json:"api_urls,omitempty"`
+	OriginURL   string        `json:"origin_url,omitempty"`
 	AllowPublic bool          `json:"allow_public"`
 	Timeout     time.Duration `json:"timeout"`
 }
@@ -115,19 +117,22 @@ type hostResolver interface {
 	LookupHost(context.Context, string) ([]string, error)
 }
 
-// Validate는 대상, 모드, 제한 시간과 API URL을 검증한다.
+// Validate는 대상, 모드, 제한 시간, origin과 API URL을 검증한다.
 func (r *DefaultScanRunner) Validate(ctx context.Context, req ScanRequest) error {
 	if _, err := normalizeTarget(req.Target); err != nil {
 		return err
 	}
-	if req.Mode != ScanModePassive && req.Mode != ScanModeActive {
-		return &ValidationError{Field: "mode", Message: "mode는 passive 또는 active여야 합니다"}
+	if req.Mode != ScanModePassive && req.Mode != ScanModeAPI && req.Mode != ScanModeActive {
+		return &ValidationError{Field: "mode", Message: "mode는 passive, api 또는 active여야 합니다"}
 	}
 	if req.Timeout < time.Second || req.Timeout > time.Hour {
 		return &ValidationError{Field: "timeout", Message: "timeout은 1초 이상 1시간 이하여야 합니다"}
 	}
-	if req.Mode == ScanModePassive && len(req.APIURLs) > 0 {
+	if req.Mode != ScanModeActive && len(req.APIURLs) > 0 {
 		return &ValidationError{Field: "api_urls", Message: "API URL은 active 모드에서만 사용할 수 있습니다"}
+	}
+	if _, err := validateOriginURL(ctx, req, r.resolver); err != nil {
+		return err
 	}
 	_, err := validateAPIURLs(ctx, req, r.resolver)
 	return err
@@ -147,7 +152,11 @@ func (r *DefaultScanRunner) Run(parent context.Context, req ScanRequest, sink Pr
 	if err != nil {
 		return ScanOutcome{}, err
 	}
-	req.Target, req.APIURLs = target, urls
+	origin, err := validateOriginURL(ctx, req, r.resolver)
+	if err != nil {
+		return ScanOutcome{}, err
+	}
+	req.Target, req.APIURLs, req.OriginURL = target, urls, origin
 	scope := ScopeDecision{Root: target, AllowPublic: req.AllowPublic}
 
 	writer := newProgressLineWriter(pub)
@@ -158,7 +167,7 @@ func (r *DefaultScanRunner) Run(parent context.Context, req ScanRequest, sink Pr
 	defer plan.Close()
 
 	started := r.now()
-	record := model.RunRecord{SchemaVersion: "2.0", ID: fmt.Sprintf("run-%d", started.UnixNano()), Request: model.RunRequestSummary{Target: req.Target, Profile: string(req.Mode), ApprovedURLSubjects: append([]string(nil), req.APIURLs...), AllowPublic: req.AllowPublic}, StartedAt: started}
+	record := model.RunRecord{SchemaVersion: "2.0", ID: fmt.Sprintf("run-%d", started.UnixNano()), Request: model.RunRequestSummary{Target: req.Target, Profile: string(req.Mode), OriginURL: req.OriginURL, ApprovedURLSubjects: append([]string(nil), req.APIURLs...), AllowPublic: req.AllowPublic}, StartedAt: started}
 	record.Manifest = newExecutionManifest(req.Mode)
 	outcome := ScanOutcome{Record: &record, Warnings: append([]ScanWarning(nil), plan.Warnings...)}
 	for _, warning := range plan.Warnings {
@@ -166,6 +175,10 @@ func (r *DefaultScanRunner) Run(parent context.Context, req ScanRequest, sink Pr
 	}
 	reporter := capabilityProgressReporter{publisher: pub}
 	var runErrors []error
+	if req.Mode == ScanModeAPI {
+		origins := webOriginsForDiscovery(req.Target, req.OriginURL, nil)
+		return r.runDiscoveryOnly(ctx, req, pub, &record, &outcome, plan.Interfaces, origins, nil, scope)
+	}
 
 	if plan.Assets == nil && plan.Orchestrator != nil {
 		plan.Assets = &assetCapability{dns: plan.Orchestrator.dns, subs: plan.Orchestrator.subs, now: r.now}
@@ -190,13 +203,13 @@ func (r *DefaultScanRunner) Run(parent context.Context, req ScanRequest, sink Pr
 		runErrors = append(runErrors, fmt.Errorf("asset discovery: %w", assetErr))
 	}
 	if req.Mode == ScanModePassive {
-		record.FinishedAt = r.now()
-		record.Finalize()
-		outcome.Record = cloneRunPointer(record)
-		outcome.Result = model.ProjectLegacy(record)
-		finalizeOutcomeWarnings(&outcome)
-		pub.event("complete", "info", "점검 완료")
-		return outcome, errors.Join(runErrors...)
+		var assetSource *model.AssetArtifact
+		if artifactUsable(asset.Meta.Status) {
+			assetSource = &asset
+		}
+		origins := webOriginsForDiscovery(req.Target, req.OriginURL, assetSource)
+		passiveOutcome, discoveryErr := r.runDiscoveryOnly(ctx, req, pub, &record, &outcome, plan.Interfaces, origins, assetSource, scope)
+		return passiveOutcome, errors.Join(append(runErrors, discoveryErr)...)
 	}
 
 	var serviceSource *model.ServiceArtifact
@@ -234,6 +247,9 @@ func (r *DefaultScanRunner) Run(parent context.Context, req ScanRequest, sink Pr
 	}
 
 	origins := webOriginsFromService(serviceSource, req.APIURLs)
+	if req.OriginURL != "" {
+		origins = webOriginsForDiscovery(req.Target, req.OriginURL, nil)
+	}
 	if plan.Interfaces == nil {
 		setCapabilityState(&record, model.CapabilityInterfaces, model.CapabilitySkippedMissingInput, r.now(), nil, "capability unavailable")
 	} else if len(origins) == 0 {
@@ -334,12 +350,70 @@ func newExecutionManifest(mode ScanMode) []model.CapabilityExecution {
 	out := make([]model.CapabilityExecution, 0, len(capabilities))
 	for _, capability := range capabilities {
 		status := model.CapabilityRequested
-		if mode == ScanModePassive && capability != model.CapabilityAssets {
+		if (mode == ScanModePassive && capability != model.CapabilityAssets && capability != model.CapabilityInterfaces) || (mode == ScanModeAPI && capability != model.CapabilityInterfaces) {
 			status = model.CapabilityNotRequested
 		}
 		out = append(out, model.CapabilityExecution{Capability: capability, Status: status})
 	}
 	return out
+}
+
+func (r *DefaultScanRunner) runDiscoveryOnly(ctx context.Context, req ScanRequest, pub *progressPublisher, record *model.RunRecord, outcome *ScanOutcome, discoverer InterfaceDiscoverer, origins model.WebOriginSet, asset *model.AssetArtifact, scope ScopeDecision) (ScanOutcome, error) {
+	if req.Mode == ScanModePassive && asset == nil {
+		setCapabilityState(record, model.CapabilityInterfaces, model.CapabilitySkippedMissingInput, r.now(), nil, "usable asset artifact unavailable")
+		return finishOutcome(*outcome, *record, r.now()), nil
+	}
+	if discoverer == nil {
+		setCapabilityState(record, model.CapabilityInterfaces, model.CapabilityFailed, r.now(), nil, "capability unavailable")
+		return finishOutcome(*outcome, *record, r.now()), errors.New("interface discovery capability unavailable")
+	}
+	setCapabilityState(record, model.CapabilityInterfaces, model.CapabilityRunning, r.now(), nil, "")
+	artifact, err := discoverer.DiscoverInterface(ctx, InterfaceDiscoveryInput{AssetSource: asset, Origins: origins, Scope: scope}, capabilityProgressReporter{publisher: pub})
+	normalizeCanceledArtifact(&artifact.Meta, err, r.now())
+	record.Artifacts.Interfaces = &artifact
+	appendArtifactWarnings(outcome, record, artifact.Meta)
+	setCapabilityState(record, model.CapabilityInterfaces, capabilityStatus(artifact.Meta.Status), r.now(), refPointer(artifact.Meta.Ref()), "")
+	finished := finishOutcome(*outcome, *record, r.now())
+	if err == nil {
+		pub.event("complete", "info", "점검 완료")
+		return finished, nil
+	}
+	return finished, fmt.Errorf("interface discovery: %w", err)
+}
+
+func webOriginsForDiscovery(target, explicit string, asset *model.AssetArtifact) model.WebOriginSet {
+	if explicit != "" {
+		return model.WebOriginSet{{URL: explicit, Source: "origin", Explicit: true}}
+	}
+	hosts := []string{target}
+	if asset != nil && net.ParseIP(target) == nil {
+		seen := map[string]bool{target: true}
+		for _, sub := range asset.Assets.Subdomains {
+			host := strings.ToLower(strings.TrimSuffix(sub.Name, "."))
+			if hostMatchesTarget(host, target) && !seen[host] {
+				seen[host] = true
+				hosts = append(hosts, host)
+			}
+		}
+		sort.Strings(hosts[1:])
+	}
+	origins := make(model.WebOriginSet, 0, min(len(hosts)*2, maxAPIOrigins))
+	for _, host := range hosts {
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
+		for _, scheme := range []string{"http", "https"} {
+			if len(origins) == maxAPIOrigins {
+				return origins
+			}
+			source := "subdomain"
+			if len(origins) < 2 {
+				source = "root"
+			}
+			origins = append(origins, model.WebOrigin{URL: scheme + "://" + host + "/", Source: source})
+		}
+	}
+	return origins
 }
 
 func setCapabilityState(record *model.RunRecord, capability model.CapabilityID, status model.CapabilityStatus, at time.Time, artifact *model.ArtifactRef, warning string) {
@@ -580,6 +654,60 @@ func hostMatchesTarget(host, target string) bool {
 		return hostIP != nil && hostIP.Equal(targetIP)
 	}
 	return host == target || strings.HasSuffix(host, "."+target)
+}
+
+func validateOriginURL(ctx context.Context, req ScanRequest, resolver hostResolver) (string, error) {
+	if req.OriginURL == "" {
+		return "", nil
+	}
+	raw := req.OriginURL
+	invalid := func(message string) (string, error) {
+		return "", &ValidationError{Field: "origin_url", Message: message}
+	}
+	if len(raw) > 2048 || strings.TrimSpace(raw) != raw {
+		return invalid("origin_url 길이 또는 공백이 유효하지 않습니다")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !u.IsAbs() || u.Opaque != "" || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") || (u.Path != "" && u.Path != "/") || u.RawPath != "" {
+		return invalid("origin_url은 경로가 없는 절대 http/https 루트 URL이어야 합니다")
+	}
+	host, err := normalizeTarget(strings.ToLower(u.Hostname()))
+	if err != nil {
+		return invalid("origin_url 호스트명이 유효하지 않습니다")
+	}
+	target, _ := normalizeTarget(req.Target)
+	if !hostMatchesTarget(host, target) {
+		return invalid("origin_url 호스트는 target 또는 그 서브도메인이어야 합니다")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return invalid("origin_url 포트가 유효하지 않습니다")
+		}
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return invalid("origin_url 포트가 유효하지 않습니다")
+	}
+	ips, err := resolver.LookupHost(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return invalid("origin_url 호스트를 해석할 수 없습니다: " + host)
+	}
+	for _, rawIP := range ips {
+		ip := net.ParseIP(rawIP)
+		if ip == nil || rejectedDiscoveryIP(ip) || !req.AllowPublic && isPublicIP(ip) {
+			return invalid("origin_url 주소에는 allow_public이 필요하거나 주소가 유효하지 않습니다")
+		}
+	}
+	port := u.Port()
+	u.Path = "/"
+	u.Host = host
+	if strings.Contains(host, ":") {
+		u.Host = "[" + host + "]"
+	}
+	if port != "" {
+		u.Host = net.JoinHostPort(host, port)
+	}
+	return u.String(), nil
 }
 
 // IsToolUnavailable은 오류가 외부 도구 누락인지 판정한다.

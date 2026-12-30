@@ -38,9 +38,10 @@ type ServiceDiscoveryInput struct {
 }
 
 type InterfaceDiscoveryInput struct {
-	Source  *model.ServiceArtifact
-	Origins model.WebOriginSet
-	Scope   ScopeDecision
+	Source      *model.ServiceArtifact
+	AssetSource *model.AssetArtifact
+	Origins     model.WebOriginSet
+	Scope       ScopeDecision
 }
 
 type AssessmentInput struct {

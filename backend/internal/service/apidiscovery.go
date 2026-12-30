@@ -191,7 +191,8 @@ func (c *APICollector) Discover(parent context.Context, req ScanRequest, asset m
 }
 
 // DiscoverInterface produces a self-contained interface artifact from admitted origins.
-// It fetches documents only; inventoried endpoint paths are never requested.
+// It fetches admitted roots, scripts, specs, and bounded same-origin redirects.
+// Fetched resources may overlap candidates; candidates are not probed for verification or sent to assessment.
 func (c *APICollector) DiscoverInterface(parent context.Context, input InterfaceDiscoveryInput, reporter CapabilityReporter) (model.InterfaceArtifact, error) {
 	started := time.Now()
 	artifact := model.InterfaceArtifact{Meta: newArtifactMeta(model.CapabilityInterfaces, "interface_artifact", started), Origins: append(model.WebOriginSet(nil), input.Origins...)}
@@ -200,6 +201,9 @@ func (c *APICollector) DiscoverInterface(parent context.Context, input Interface
 		if len(artifact.Origins) == 0 {
 			artifact.Origins = webOriginsFromService(input.Source, nil)
 		}
+	}
+	if input.AssetSource != nil && artifactUsable(input.AssetSource.Meta.Status) {
+		artifact.Meta.Inputs = append(artifact.Meta.Inputs, input.AssetSource.Meta.Ref())
 	}
 	if len(artifact.Origins) == 0 {
 		finishArtifact(&artifact.Meta, time.Now(), 0, ErrMissingArtifact)
@@ -215,7 +219,7 @@ func (c *APICollector) DiscoverInterface(parent context.Context, input Interface
 			continue
 		}
 		u.Path, u.RawPath, u.RawQuery, u.Fragment = "/", "", "", ""
-		state.origins = append(state.origins, apiOrigin{url: u, root: admitted.Source == "service", explicit: admitted.Explicit})
+		state.origins = append(state.origins, apiOrigin{url: u, root: admitted.Source == "service" || admitted.Source == "root" || admitted.Source == "origin", explicit: admitted.Explicit})
 		state.allowed[originKey(u)] = true
 	}
 	for _, origin := range state.origins {
